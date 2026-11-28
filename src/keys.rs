@@ -291,6 +291,9 @@ fn write_metadata(host: &str, metadata: &TrustMetadata) -> Result<(), Error> {
     restrict_permissions(&meta_path)
 }
 
+/// Create the trust directory if needed. On unix it is kept at 0700: it
+/// holds the pins and the trust lock, which no other user should be able to
+/// open (a readable lock file is one another user could hold).
 fn ensure_trust_dir() -> Result<(), Error> {
     let trust_dir = dirs::trust_dir();
     fs::create_dir_all(&trust_dir).map_err(|e| {
@@ -298,7 +301,15 @@ fn ensure_trust_dir() -> Result<(), Error> {
             "failed to create trust dir {}: {e}",
             trust_dir.display()
         ))
-    })
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&trust_dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
+            Error::Manifest(format!("failed to chmod {}: {e}", trust_dir.display()))
+        })?;
+    }
+    Ok(())
 }
 
 /// Choose the key a capability document is allowed to be verified under.
@@ -454,15 +465,29 @@ impl RotationLock {
     fn acquire(host: &str) -> Result<Self, Error> {
         ensure_trust_dir()?;
         let path = dirs::trust_dir().join(format!("{host}.lock"));
-        let file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
-            .map_err(|e| Error::Manifest(format!("failed to open {}: {e}", path.display())))?;
+        let open = || {
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create(true).truncate(false);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            options
+                .open(&path)
+                .map_err(|e| Error::Manifest(format!("failed to open {}: {e}", path.display())))
+        };
+        let mut file = open()?;
         let deadline = std::time::Instant::now() + Self::WAIT;
         loop {
             match file.try_lock() {
+                // The lock is on the inode this handle opened. If the path no
+                // longer names that inode (the file was unlinked, and maybe
+                // recreated, between the open and the lock), holding it
+                // excludes nobody: start over on what the path names now.
+                Ok(()) if !still_named_by(&file, &path) => {
+                    file = open()?;
+                }
                 Ok(()) => return Ok(Self { _file: file }),
                 Err(fs::TryLockError::WouldBlock) => {
                     if std::time::Instant::now() >= deadline {
@@ -483,6 +508,26 @@ impl RotationLock {
                 }
             }
         }
+    }
+}
+
+/// Whether `path` still names the file `file` has open (unix: same device
+/// and inode). Elsewhere this is always true: Windows keeps an open file's
+/// name reserved until its last handle closes, so the name cannot be taken
+/// by a new file while a launcher holds the lock.
+fn still_named_by(file: &fs::File, path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (file.metadata(), fs::metadata(path)) {
+            (Ok(held), Ok(named)) => held.dev() == named.dev() && held.ino() == named.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (file, path);
+        true
     }
 }
 
@@ -1146,7 +1191,9 @@ mod tests {
     /// owner's. The lock file is deleted and recreated by another owner
     /// while the first still holds its handle; when the first releases, the
     /// new owner's lock survives.
-    #[cfg(unix)] // Windows refuses to delete a file that is open.
+    // Unix only: on Windows a deleted, still-open file stays delete-pending,
+    // so its name cannot be recreated until the first handle closes.
+    #[cfg(unix)]
     #[test]
     fn releasing_a_lock_never_releases_another_owners_lock() {
         let _home = temp_home();
@@ -1178,5 +1225,37 @@ mod tests {
         drop(held);
         assert!(lock_is_free(host));
         let _again = RotationLock::acquire(host).unwrap();
+    }
+
+    /// A handle whose file was unlinked between its open and its lock does
+    /// not count as holding the lock.
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_on_an_unlinked_file_is_not_a_lock() {
+        let _home = temp_home();
+        let host = "test.example";
+        drop(RotationLock::acquire(host).unwrap());
+        let path = dirs::trust_dir().join(format!("{host}.lock"));
+        let stale = fs::File::open(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert!(!still_named_by(&stale, &path));
+        fs::write(&path, b"").unwrap();
+        assert!(!still_named_by(&stale, &path));
+        let fresh = fs::File::open(&path).unwrap();
+        assert!(still_named_by(&fresh, &path));
+    }
+
+    /// The trust directory and the lock file are private to the user, so no
+    /// other user can open the lock file to hold it.
+    #[cfg(unix)]
+    #[test]
+    fn the_trust_dir_and_lock_file_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let _home = temp_home();
+        let host = "test.example";
+        let _held = RotationLock::acquire(host).unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dirs::trust_dir()), 0o700);
+        assert_eq!(mode(&dirs::trust_dir().join(format!("{host}.lock"))), 0o600);
     }
 }

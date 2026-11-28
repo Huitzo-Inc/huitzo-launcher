@@ -51,7 +51,8 @@ Threat model: an on-path attacker who holds a deployment's old signing key.
   pin it read, under a per-host OS lock (`flock` / `LockFileEx`) held on
   `<host>.lock` in the trust directory. The lock file is never deleted, and
   the OS releases the lock when its process ends, so a killed launcher leaves
-  no stale lock.
+  no stale lock. The trust directory is kept at 0700 and the lock file is
+  created 0600, so no other user can open it to hold the lock.
 - Minimum supported Rust version is now 1.89 (`File::lock`).
 - `huitzo ext trust-rotate` reaches the CLI even with a capability refresh
   pending, so the CLI's own checked rotation is usable from the blocked state.
