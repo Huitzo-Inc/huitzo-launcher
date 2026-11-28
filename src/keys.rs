@@ -461,7 +461,16 @@ impl RotationLock {
                 .open(&path)
             {
                 Ok(mut file) => {
-                    let _ = file.write_all(token.as_bytes());
+                    // A lock without its token could never be released by its
+                    // owner, so a failed token write gives the lock up at once.
+                    if let Err(e) = file.write_all(token.as_bytes()) {
+                        drop(file);
+                        let _ = fs::remove_file(&path);
+                        return Err(Error::Manifest(format!(
+                            "failed to write {}: {e}",
+                            path.display()
+                        )));
+                    }
                     let _ = file.sync_all();
                     return Ok(Self { path, token });
                 }
