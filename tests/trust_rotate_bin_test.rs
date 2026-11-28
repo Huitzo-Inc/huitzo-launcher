@@ -26,8 +26,8 @@ const BIN: &str = env!("CARGO_BIN_EXE_huitzo");
 
 struct Blocked {
     home: tempfile::TempDir,
-    /// Kept alive for the life of the test: it is the deployment.
-    _server: MockServer,
+    /// The deployment. Its capability mock's calls are counted.
+    server: MockServer,
     capabilities_mock_id: usize,
     host: String,
     old: SigningKey,
@@ -71,7 +71,7 @@ fn blocked() -> Blocked {
     std::fs::write(home.path().join(".needs-capability-refresh"), &api_url).unwrap();
     Blocked {
         home,
-        _server: server,
+        server,
         capabilities_mock_id,
         host,
         old,
@@ -104,7 +104,7 @@ impl Blocked {
 
     /// How many times the deployment's capability document was fetched.
     fn capability_fetches(&self) -> usize {
-        httpmock::Mock::new(self.capabilities_mock_id, &self._server).calls()
+        httpmock::Mock::new(self.capabilities_mock_id, &self.server).calls()
     }
 
     fn new_fingerprint(&self) -> String {
