@@ -28,6 +28,7 @@ struct Blocked {
     home: tempfile::TempDir,
     /// Kept alive for the life of the test: it is the deployment.
     _server: MockServer,
+    capabilities_mock_id: usize,
     host: String,
     old: SigningKey,
     new: SigningKey,
@@ -45,11 +46,13 @@ fn blocked() -> Blocked {
     let mut doc = sample_capability("test.example", "http://127.0.0.1:1/bundle", b"bundle");
     sign_capability(&mut doc, &new);
     let body = serde_json::to_string(&doc).unwrap();
-    server.mock(|when, then| {
-        when.method(httpmock::Method::GET)
-            .path("/api/v1/capabilities");
-        then.status(200).body(&body);
-    });
+    let capabilities_mock_id = server
+        .mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/api/v1/capabilities");
+            then.status(200).body(&body);
+        })
+        .id;
 
     let api_url = server.url("");
     let host = huitzo_launcher::keys::canonical_host(&api_url).unwrap();
@@ -69,6 +72,7 @@ fn blocked() -> Blocked {
     Blocked {
         home,
         _server: server,
+        capabilities_mock_id,
         host,
         old,
         new,
@@ -98,6 +102,11 @@ impl Blocked {
         .unwrap()
     }
 
+    /// How many times the deployment's capability document was fetched.
+    fn capability_fetches(&self) -> usize {
+        httpmock::Mock::new(self.capabilities_mock_id, &self._server).calls()
+    }
+
     fn new_fingerprint(&self) -> String {
         format!("sha256:{}", sha256_hex(self.new.verifying_key().as_bytes()))
     }
@@ -122,6 +131,7 @@ fn rotate_without_a_fingerprint_is_refused_and_fetches_nothing() {
         assert_eq!(out.status.code(), Some(64), "{args:?}: {}", stderr(&out));
         assert!(stderr(&out).contains("--fingerprint"), "{}", stderr(&out));
     }
+    assert_eq!(b.capability_fetches(), 0);
     assert_eq!(b.pinned(), b.old.verifying_key().as_bytes());
 }
 

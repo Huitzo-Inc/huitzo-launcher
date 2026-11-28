@@ -49,7 +49,6 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::dirs;
 use crate::errors::Error;
@@ -107,10 +106,7 @@ pub fn decode_pubkey(b64: &str) -> Result<VerifyingKey, Error> {
 
 /// Lower-case hex SHA-256 of the key's raw 32 bytes.
 fn key_sha256_hex(key: &VerifyingKey) -> String {
-    Sha256::digest(key.as_bytes())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    crate::bundle::sha256_hex(key.as_bytes())
 }
 
 /// Compute the human-facing fingerprint for a public key.
@@ -285,8 +281,8 @@ pub fn pin_or_load(host: &str, advertised: &VerifyingKey) -> Result<PinnedKey, E
     }
 
     Err(Error::TrustViolation {
+        host: host.to_string(),
         stored: existing.metadata.fingerprint,
-        advertised: fingerprint(advertised),
     })
 }
 
@@ -546,8 +542,20 @@ mod tests {
         let _home = temp_home();
         let original = make_key();
         pin_or_load("test.example", &original).unwrap();
-        let err = pin_or_load("test.example", &make_key()).unwrap_err();
+        let served = make_key();
+        let err = pin_or_load("test.example", &served).unwrap_err();
         assert!(matches!(err, Error::TrustViolation { .. }));
+        // The mismatch shows no spelling of the served key that
+        // `--fingerprint` would accept, so it cannot be pasted back in.
+        let msg = err.to_string();
+        for spelling in key_fingerprints(&served) {
+            assert!(!msg.to_lowercase().contains(&spelling), "{msg}");
+        }
+        for line in msg.lines() {
+            for token in line.split_whitespace() {
+                assert!(!fingerprint_matches(&served, token), "{line}");
+            }
+        }
         assert_eq!(
             load_pinned("test.example").unwrap().unwrap().key,
             original,

@@ -61,10 +61,9 @@ fn pin_or_load_rejects_mutated_key() {
     keys::pin_or_load("ai.example", &original).unwrap();
     let err = keys::pin_or_load("ai.example", &attacker).unwrap_err();
     match err {
-        Error::TrustViolation { stored, advertised } => {
-            assert_ne!(stored, advertised);
-            assert!(stored.starts_with("SHA256:"));
-            assert!(advertised.starts_with("SHA256:"));
+        Error::TrustViolation { host, stored } => {
+            assert_eq!(host, "ai.example");
+            assert_eq!(stored, keys::fingerprint(&original));
         }
         other => panic!("expected TrustViolation, got {other:?}"),
     }

@@ -160,7 +160,11 @@ pub enum Error {
     Exec(String),
     /// Deployment-root key fingerprint mismatch on TOFU verification.
     /// Critical security event; refuse to continue.
-    TrustViolation { stored: String, advertised: String },
+    ///
+    /// Carries no fingerprint of the served key on purpose: the screen a user
+    /// meets first in an attack must not show a value `--fingerprint` would
+    /// accept (huitzo#2369).
+    TrustViolation { host: String, stored: String },
     /// `--launcher-trust-rotate` without `--fingerprint <value>`. Nothing the
     /// deployment serves can authenticate a new key, so the rotation is
     /// refused before any network call (huitzo#2369).
@@ -449,12 +453,11 @@ impl fmt::Display for Error {
                  Update manually: https://github.com/Huitzo-Inc/huitzo-launcher/releases"
             ),
             Error::Exec(detail) => write!(f, "Failed to exec into Python CLI: {detail}"),
-            Error::TrustViolation { stored, advertised } => write!(
+            Error::TrustViolation { host, stored } => write!(
                 f,
-                "Deployment trust mismatch\n\
-                 \x20 Stored fingerprint:     {stored}\n\
-                 \x20 Advertised fingerprint: {advertised}\n\n\
-                 The deployment now serves a key you have not confirmed. Refusing to install bundle.\n\n\
+                "Deployment trust mismatch for {host}\n\
+                 \x20 Pinned fingerprint: {stored}\n\n\
+                 {host} now serves a different key, which you have not confirmed. Refusing to continue.\n\n\
                  If the deployment announced a key rotation:\n\
                  \x20 1. Update the launcher first, if an update is offered:\n\
                  \x20      huitzo --launcher-update\n\
@@ -765,8 +768,8 @@ mod tests {
     #[test]
     fn trust_violation_names_the_checked_rotation_and_no_link() {
         let msg = Error::TrustViolation {
+            host: "huitzo.ai".to_string(),
             stored: "SHA256:aaaaaaa:bbbbbbb:ccccccc:ddddddd:eeee".to_string(),
-            advertised: "SHA256:1111111:2222222:3333333:4444444:5555".to_string(),
         }
         .to_string();
         assert!(

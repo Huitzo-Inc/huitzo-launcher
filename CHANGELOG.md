@@ -27,14 +27,17 @@ Threat model: an on-path attacker who holds a deployment's old signing key.
   the display form). It runs on its own, before the capability refresh, so it
   works from the state where a trust mismatch stops every other command, and
   it never starts the CLI. It fetches the key over https only (plain http only
-  to loopback) and requires the document to be signed by the key it
-  advertises. A missing fingerprint exits 64, a wrong one 77, and neither
-  touches the pin.
+  to loopback), follows no redirect, and requires the document to be signed
+  by the key it advertises. A missing fingerprint exits 64, a wrong one 77,
+  and neither touches the pin. The wrong-fingerprint error repeats no
+  fingerprint.
 - **The trust-mismatch message** names the checked commands
   (`huitzo --launcher-trust-rotate --fingerprint <value from the advisory
   email/status page>` or `huitzo ext trust-rotate --fingerprint ...`), tells the
   user to run `huitzo --launcher-update` first if an update is offered, and
-  shows no link.
+  shows no link. It shows only the pinned fingerprint: the served key's
+  fingerprint is no longer printed, so the screen an attacker causes never
+  offers a value `--fingerprint` would accept.
 - `huitzo ext trust-rotate` reaches the CLI even with a capability refresh
   pending, so the CLI's own checked rotation is usable from the blocked state.
 - Key fingerprints are displayed in the CLI's form,

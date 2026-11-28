@@ -82,12 +82,21 @@ pub struct ExtensionInfo {
 /// verification operates on the exact bytes received, not on a re-serialized
 /// struct that may differ in whitespace / key order).
 pub fn fetch(api_url: &str) -> Result<(CapabilityDoc, Vec<u8>), Error> {
+    fetch_with(api_url, true)
+}
+
+/// [`fetch`], optionally refusing redirects. With `follow_redirects` off any
+/// non-2xx answer (a `3xx` included) is an error, so the request can never
+/// be moved off the URL the caller checked.
+fn fetch_with(api_url: &str, follow_redirects: bool) -> Result<(CapabilityDoc, Vec<u8>), Error> {
     let url = format!("{}{}", api_url.trim_end_matches('/'), CAPABILITIES_PATH);
 
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(FETCH_TIMEOUT_SECS)))
-        .build()
-        .into();
+    let mut config =
+        ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(FETCH_TIMEOUT_SECS)));
+    if !follow_redirects {
+        config = config.max_redirects(0);
+    }
+    let agent: ureq::Agent = config.build().into();
 
     let mut response = agent
         .get(&url)
@@ -98,6 +107,12 @@ pub fn fetch(api_url: &str) -> Result<(CapabilityDoc, Vec<u8>), Error> {
         .header("Accept", "application/json")
         .call()
         .map_err(|e| Error::Network(format!("Failed to fetch {url}: {e}")))?;
+    if !follow_redirects && !response.status().is_success() {
+        return Err(Error::Network(format!(
+            "{url} answered HTTP {}; a key-rotation fetch follows no redirects",
+            response.status().as_u16()
+        )));
+    }
 
     let mut buf = Vec::new();
     response
@@ -187,9 +202,11 @@ pub fn is_secure_api_url(api_url: &str) -> bool {
 
 /// Fetch the key `api_url` serves, without trusting it.
 ///
-/// The document must verify under the key it advertises, which proves the
-/// server holds that key's private half. Whether it is the *right* key is
-/// the caller's out-of-band fingerprint check. Nothing is pinned here.
+/// The URL must pass [`is_secure_api_url`], and no redirect is followed, so
+/// the https rule holds for the request actually made. The document must
+/// verify under the key it advertises, which proves the server holds that
+/// key's private half. Whether it is the *right* key is the caller's
+/// out-of-band fingerprint check. Nothing is pinned here.
 pub fn fetch_rotation_candidate(api_url: &str) -> Result<VerifyingKey, Error> {
     if !is_secure_api_url(api_url) {
         return Err(Error::TrustRotate(format!(
@@ -197,13 +214,15 @@ pub fn fetch_rotation_candidate(api_url: &str) -> Result<VerifyingKey, Error> {
              (plain http only to a loopback address such as localhost)"
         )));
     }
-    let (doc, _raw) = fetch(api_url)?;
-    let advertised = keys::decode_pubkey(&doc.public_key)?;
-    verify(&doc, &advertised).map_err(|_| Error::BundleVerify {
-        reason: "the served capability document is not signed by the key it advertises; \
-                 refusing to rotate"
-            .to_string(),
-    })?;
+    let (doc, _raw) = fetch_with(api_url, false)?;
+    let unusable = |detail: &str| {
+        Error::TrustRotate(format!(
+            "the deployment's capability document {detail}; the pin is unchanged"
+        ))
+    };
+    let advertised = keys::decode_pubkey(&doc.public_key)
+        .map_err(|_| unusable("advertises no valid Ed25519 key"))?;
+    verify(&doc, &advertised).map_err(|_| unusable("is not signed by the key it advertises"))?;
     Ok(advertised)
 }
 

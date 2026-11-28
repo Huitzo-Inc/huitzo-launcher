@@ -244,17 +244,52 @@ fn rotated_deployment(old: &SigningKey, new: &SigningKey) -> MockServer {
 fn rotate_without_a_fingerprint_is_refused_before_any_fetch() {
     let _home = TempHome::new();
     let old = make_signing_key();
-    let new = make_signing_key();
-    let server = rotated_deployment(&old, &new);
-    let hits = server.mock(|when, then| {
-        when.path("/never-called");
-        then.status(500);
+    capabilities::fetch_and_verify(&serve(&doc_signed_by(&old)).url(""), HOST).unwrap();
+
+    let server = MockServer::start();
+    let body = serde_json::to_string(&doc_signed_by(&make_signing_key())).unwrap();
+    let capabilities_mock = server.mock(|when, then| {
+        when.method(httpmock::Method::GET)
+            .path("/api/v1/capabilities");
+        then.status(200).body(&body);
     });
     for empty in ["", "   "] {
         let err = capabilities::rotate_trust(&server.url(""), HOST, empty).unwrap_err();
         assert!(matches!(err, Error::FingerprintRequired), "{err:?}");
     }
-    hits.assert_calls(0);
+    capabilities_mock.assert_calls(0);
+    assert_eq!(pinned_key(), old.verifying_key());
+}
+
+/// The https-or-loopback rule holds for the request actually made: a
+/// redirect from the checked URL is refused, never followed.
+#[test]
+fn rotate_follows_no_redirect() {
+    let _home = TempHome::new();
+    let old = make_signing_key();
+    let new = make_signing_key();
+    let target = rotated_deployment(&old, &new);
+    let target_mock = target.mock(|when, then| {
+        when.path("/elsewhere/api/v1/capabilities");
+        then.status(200)
+            .body(serde_json::to_string(&doc_signed_by(&new)).unwrap());
+    });
+    let redirector = MockServer::start();
+    let location = target.url("/elsewhere/api/v1/capabilities");
+    redirector.mock(|when, then| {
+        when.path("/api/v1/capabilities");
+        then.status(302).header("location", &location);
+    });
+
+    let err = capabilities::rotate_trust(
+        &redirector.url(""),
+        HOST,
+        &keys::fingerprint(&new.verifying_key()),
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::Network(_)), "{err:?}");
+    assert!(err.to_string().contains("302"), "{err}");
+    target_mock.assert_calls(0);
     assert_eq!(pinned_key(), old.verifying_key());
 }
 
@@ -328,7 +363,12 @@ fn rotate_refuses_a_key_the_server_cannot_sign_with() {
         &keys::fingerprint(&new.verifying_key()),
     )
     .unwrap_err();
-    assert!(matches!(err, Error::BundleVerify { .. }), "{err:?}");
+    assert!(matches!(err, Error::TrustRotate(_)), "{err:?}");
+    assert!(
+        err.to_string()
+            .contains("not signed by the key it advertises"),
+        "{err}"
+    );
     assert_eq!(pinned_key(), old.verifying_key());
 }
 

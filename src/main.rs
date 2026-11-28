@@ -138,7 +138,9 @@ fn fingerprint_arg(args: &[String]) -> Option<String> {
 
 /// The deployment `--launcher-trust-rotate` acts on: the one a pending
 /// capability refresh names (the state a trust mismatch blocks), else the
-/// launcher's active deployment.
+/// launcher's active deployment. The manifest records only the host, so that
+/// fallback assumes https; a plain-http local deployment is reached through
+/// the marker that `huitzo login` / `huitzo config set api_url` write.
 fn rotation_target() -> Result<String, Error> {
     if let Ok(marked) = std::fs::read_to_string(dirs::capability_refresh_marker()) {
         let marked = marked.trim();
@@ -203,14 +205,28 @@ fn launcher_trust_rotate(args: &[String]) -> ! {
     std::process::exit(0);
 }
 
+/// The CLI's global options that take a separate value (`--output json`).
+const CLI_GLOBAL_VALUE_OPTIONS: [&str; 2] = ["--config", "--output"];
+
 /// Whether `args` run the CLI's own fingerprint-checked rotation,
-/// `huitzo ext trust-rotate`. The capability refresh is skipped for it: a
-/// pending refresh against a rotated deployment would otherwise stop the
-/// launcher with the very mismatch this command exists to resolve. Skipping
-/// it widens nothing, since the refresh only stages a bundle under the pin.
+/// `huitzo ext trust-rotate`: the first command word is `ext` and the next
+/// argument is `trust-rotate`, with only the CLI's global options before
+/// them. The capability refresh is skipped for it: a pending refresh against
+/// a rotated deployment would otherwise stop the launcher with the very
+/// mismatch this command exists to resolve. Skipping it widens nothing,
+/// since the refresh only stages a bundle under the pin.
 fn is_cli_trust_rotate(args: &[String]) -> bool {
-    args.windows(2)
-        .any(|w| w[0] == "ext" && w[1] == "trust-rotate")
+    let mut i = 0;
+    while let Some(arg) = args.get(i) {
+        if CLI_GLOBAL_VALUE_OPTIONS.contains(&arg.as_str()) {
+            i += 2;
+        } else if arg.starts_with('-') {
+            i += 1;
+        } else {
+            return arg == "ext" && args.get(i + 1).is_some_and(|a| a == "trust-rotate");
+        }
+    }
+    false
 }
 
 /// Continue into the CLI after an explicit `--launcher-bootstrap`.
@@ -1030,7 +1046,30 @@ mod tests {
             "--fingerprint",
             "x"
         ])));
+        assert!(is_cli_trust_rotate(&argv(&[
+            "--config",
+            "ext",
+            "ext",
+            "trust-rotate"
+        ])));
         assert!(!is_cli_trust_rotate(&argv(&["ext", "list"])));
+        assert!(!is_cli_trust_rotate(&argv(&[
+            "secrets",
+            "set",
+            "NAME",
+            "ext",
+            "trust-rotate"
+        ])));
+        assert!(!is_cli_trust_rotate(&argv(&[
+            "pack",
+            "run",
+            "p",
+            "--",
+            "ext",
+            "trust-rotate"
+        ])));
+        assert!(!is_cli_trust_rotate(&argv(&["ext"])));
+        assert!(!is_cli_trust_rotate(&argv(&[])));
         assert!(!is_cli_trust_rotate(&argv(&["trust-rotate", "ext"])));
         assert!(!is_cli_trust_rotate(&argv(&[
             "pack",
