@@ -463,6 +463,13 @@ impl RotationLock {
     const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
     fn acquire(host: &str) -> Result<Self, Error> {
+        Self::acquire_with(host, |_| {})
+    }
+
+    /// [`Self::acquire`], with `before_first_lock` run once between opening
+    /// the lock file and the first lock attempt. Tests use it to replace the
+    /// file under the open handle.
+    fn acquire_with(host: &str, before_first_lock: impl FnOnce(&Path)) -> Result<Self, Error> {
         ensure_trust_dir()?;
         let path = dirs::trust_dir().join(format!("{host}.lock"));
         let open = || {
@@ -478,28 +485,18 @@ impl RotationLock {
                 .map_err(|e| Error::Manifest(format!("failed to open {}: {e}", path.display())))
         };
         let mut file = open()?;
+        before_first_lock(&path);
         let deadline = std::time::Instant::now() + Self::WAIT;
         loop {
             match file.try_lock() {
                 // The lock is on the inode this handle opened. If the path no
                 // longer names that inode (the file was unlinked, and maybe
                 // recreated, between the open and the lock), holding it
-                // excludes nobody: start over on what the path names now.
-                Ok(()) if !still_named_by(&file, &path) => {
-                    file = open()?;
-                }
+                // excludes nobody: drop it and retry on what the path names
+                // now, within the same deadline.
+                Ok(()) if !still_named_by(&file, &path) => file = open()?,
                 Ok(()) => return Ok(Self { _file: file }),
-                Err(fs::TryLockError::WouldBlock) => {
-                    if std::time::Instant::now() >= deadline {
-                        return Err(Error::TrustRotate(format!(
-                            "another launcher process is changing the pin for {host} \
-                             (it holds the lock on {}); run the command again once it \
-                             has finished",
-                            path.display()
-                        )));
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                }
+                Err(fs::TryLockError::WouldBlock) => {}
                 Err(fs::TryLockError::Error(e)) => {
                     return Err(Error::Manifest(format!(
                         "failed to lock {}: {e}",
@@ -507,6 +504,15 @@ impl RotationLock {
                     )));
                 }
             }
+            if std::time::Instant::now() >= deadline {
+                return Err(Error::TrustRotate(format!(
+                    "another launcher process is changing the pin for {host} \
+                     (it holds the lock on {}); run the command again once it \
+                     has finished",
+                    path.display()
+                )));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
         }
     }
 }
@@ -1257,5 +1263,30 @@ mod tests {
         let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&dirs::trust_dir()), 0o700);
         assert_eq!(mode(&dirs::trust_dir().join(format!("{host}.lock"))), 0o600);
+    }
+
+    /// `acquire` itself re-checks the inode: the lock file is unlinked and
+    /// recreated between its open and its lock, and the guard it returns
+    /// holds the file the path names now, which a probe cannot lock.
+    #[cfg(unix)]
+    #[test]
+    fn acquire_retakes_a_lock_whose_file_was_replaced_before_locking() {
+        use std::os::unix::fs::MetadataExt;
+        let _home = temp_home();
+        let host = "test.example";
+        let guard = RotationLock::acquire_with(host, |path| {
+            fs::remove_file(path).unwrap();
+            fs::write(path, b"").unwrap();
+        })
+        .unwrap();
+        let path = dirs::trust_dir().join(format!("{host}.lock"));
+        assert_eq!(
+            guard._file.metadata().unwrap().ino(),
+            fs::metadata(&path).unwrap().ino(),
+            "the guard holds the replaced file, not the one the path names"
+        );
+        assert!(!lock_is_free(host));
+        drop(guard);
+        assert!(lock_is_free(host));
     }
 }
