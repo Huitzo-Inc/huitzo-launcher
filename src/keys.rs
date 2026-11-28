@@ -48,7 +48,8 @@
 //!   created exclusively), re-reads the pin, and replaces it only if it is
 //!   still that pin. Otherwise it refuses and asks for the command again.
 //!   Under the lock the only other writer is a first-use TOFU, which cannot
-//!   replace an existing pin.
+//!   replace an existing pin and writes its sidecar under the same lock,
+//!   only while the pin is still its key.
 //!
 //! Every file is written whole under its own staging name, so a race can
 //! only lose a whole write, never interleave one. `load_pinned` treats the
@@ -230,18 +231,38 @@ pub fn load_pinned(host: &str) -> Result<Option<PinnedKey>, Error> {
 
 /// Create `host`'s pin for `key` only if no pin exists (link-if-absent).
 ///
-/// `Ok(true)`: this call created the pin and wrote its sidecar.
-/// `Ok(false)`: a pin already existed; nothing was written.
+/// `Ok(true)`: this call created the pin. `Ok(false)`: a pin already
+/// existed and nothing was written. Either way the caller reloads the pin
+/// and decides against what is actually there.
+///
+/// The sidecar is written under the host's rotation lock, and only while
+/// the pin still holds `key`, so a rotation that replaced the pin right
+/// after the link keeps its own sidecar. `lock_held` is set by a caller
+/// that already holds that lock ([`rotate_confirmed`]). Without the lock
+/// (another rotation is stuck) the sidecar is skipped: it only annotates
+/// the pin, and `load_pinned` reconstructs what it needs.
 fn create_pin_if_absent(
     host: &str,
     key: &VerifyingKey,
-    first_seen: Option<String>,
+    lock_held: bool,
+    after_link: impl FnOnce(),
 ) -> Result<bool, Error> {
     ensure_trust_dir()?;
     if !create_new_atomic(&dirs::pinned_key_path(host), key.as_bytes())? {
         return Ok(false);
     }
-    write_pin_metadata(host, key, first_seen)?;
+    after_link();
+    let _lock = if lock_held {
+        None
+    } else {
+        match RotationLock::acquire(host) {
+            Ok(lock) => Some(lock),
+            Err(_) => return Ok(true),
+        }
+    };
+    if load_pinned(host)?.is_some_and(|p| p.key == *key) {
+        write_pin_metadata(host, key, None)?;
+    }
     Ok(true)
 }
 
@@ -287,33 +308,36 @@ fn ensure_trust_dir() -> Result<(), Error> {
 /// * Otherwise → `TrustViolation`. Nothing here, and nothing in the
 ///   document, can move an existing pin; see [`rotate_confirmed`].
 pub fn pin_or_load(host: &str, advertised: &VerifyingKey) -> Result<PinnedKey, Error> {
-    pin_or_load_with(host, advertised, || {})
+    pin_or_load_with(host, advertised, || {}, || {})
 }
 
 /// [`pin_or_load`], with `before_first_write` run between the "no pin yet"
 /// check and the first-use write: the window a concurrent writer can use.
 /// Tests drive it to interleave a rotation there deterministically.
+///
+/// `after_link` runs between this process creating the pin and writing its
+/// sidecar, the window in which a rotation can replace the new pin.
 fn pin_or_load_with(
     host: &str,
     advertised: &VerifyingKey,
     before_first_write: impl FnOnce(),
+    after_link: impl FnOnce(),
 ) -> Result<PinnedKey, Error> {
     let existing = match load_pinned(host)? {
         Some(existing) => existing,
         None => {
             before_first_write();
-            if create_pin_if_absent(host, advertised, None)? {
-                eprintln!("Pinning new signing key for {host}");
-                let pinned = load_pinned(host)?.ok_or_else(|| {
-                    Error::Manifest(format!("the new pin for {host} disappeared"))
-                })?;
-                eprintln!("  fingerprint: {}", pinned.metadata.fingerprint);
-                return Ok(pinned);
-            }
-            // Another writer created the pin first: decide against it.
-            load_pinned(host)?.ok_or_else(|| {
+            let created = create_pin_if_absent(host, advertised, false, after_link)?;
+            // Won or lost, decide against the pin that is actually there: a
+            // rotation may have replaced the one this process just created.
+            let now = load_pinned(host)?.ok_or_else(|| {
                 Error::Manifest(format!("the pin for {host} disappeared while pinning"))
-            })?
+            })?;
+            if created && now.key == *advertised {
+                eprintln!("Pinning new signing key for {host}");
+                eprintln!("  fingerprint: {}", now.metadata.fingerprint);
+            }
+            now
         }
     };
 
@@ -388,7 +412,7 @@ fn rotate_confirmed_with(
     };
     match read_key {
         None => {
-            if !create_pin_if_absent(host, advertised, None)? {
+            if !create_pin_if_absent(host, advertised, true, || {})? {
                 // A first-use pin appeared since the read. Unconfirmed or
                 // not, it is not the pin the user's confirmation was made
                 // against, so it is not replaced here.
@@ -412,10 +436,13 @@ fn rotate_confirmed_with(
     Ok(RotateOutcome::Rotated { previous })
 }
 
-/// The per-host rotation lock: `<host>.lock` in the trust directory,
-/// created exclusively and removed on drop.
+/// The per-host trust lock: `<host>.lock` in the trust directory, created
+/// exclusively. It holds an owner token, and `Drop` removes it only while it
+/// still holds that token, so a process never removes a lock another one
+/// took after this one's was deleted by hand.
 struct RotationLock {
     path: std::path::PathBuf,
+    token: String,
 }
 
 impl RotationLock {
@@ -425,6 +452,7 @@ impl RotationLock {
     fn acquire(host: &str) -> Result<Self, Error> {
         ensure_trust_dir()?;
         let path = dirs::trust_dir().join(format!("{host}.lock"));
+        let token = format!("{}:{}", std::process::id(), now_nanos());
         let deadline = std::time::Instant::now() + Self::WAIT;
         loop {
             match fs::OpenOptions::new()
@@ -432,7 +460,11 @@ impl RotationLock {
                 .create_new(true)
                 .open(&path)
             {
-                Ok(_) => return Ok(Self { path }),
+                Ok(mut file) => {
+                    let _ = file.write_all(token.as_bytes());
+                    let _ = file.sync_all();
+                    return Ok(Self { path, token });
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     if std::time::Instant::now() >= deadline {
                         return Err(Error::TrustRotate(format!(
@@ -456,8 +488,19 @@ impl RotationLock {
 
 impl Drop for RotationLock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        if fs::read_to_string(&self.path).is_ok_and(|held| held == self.token) {
+            let _ = fs::remove_file(&self.path);
+        }
     }
+}
+
+/// Nanoseconds since the epoch, for a lock owner token (0 on a clock error).
+fn now_nanos() -> u128 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default()
 }
 
 /// Extract the canonical host (`example.com` or `example.com:8443`) from a
@@ -533,13 +576,17 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), Error> {
     })
 }
 
-/// Create `path` holding `bytes` only if it does not exist, atomically.
+/// Create `path` holding `bytes` only if it does not exist.
 ///
 /// The content is staged, then hard-linked into place: the link fails if
-/// `path` exists, so this never replaces a file and a reader never sees a
-/// partial one. `Ok(false)` means `path` already existed. On a filesystem
-/// without hard links it falls back to an exclusive create of `path`
-/// itself, which still never replaces a file.
+/// `path` exists, so this never replaces a file, and a reader never sees a
+/// partial one. `Ok(false)` means `path` already existed.
+///
+/// Only when the filesystem refuses hard links (unsupported or not
+/// permitted, as on FAT) does it fall back to an exclusive create of `path`
+/// itself. That still never replaces a file, but a concurrent reader can
+/// briefly see it empty and fail closed as "corrupt"; a failed write removes
+/// the file again. Any other link error is returned.
 fn create_new_atomic(path: &Path, bytes: &[u8]) -> Result<bool, Error> {
     let tmp = stage(path, bytes)?;
     let linked = fs::hard_link(&tmp, path);
@@ -547,7 +594,12 @@ fn create_new_atomic(path: &Path, bytes: &[u8]) -> Result<bool, Error> {
     match linked {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-        Err(_) => {
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
             let mut file = match fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -562,12 +614,23 @@ fn create_new_atomic(path: &Path, bytes: &[u8]) -> Result<bool, Error> {
                     )));
                 }
             };
-            restrict_permissions(path)?;
-            file.write_all(bytes)
-                .map_err(|e| Error::Manifest(format!("failed to write {}: {e}", path.display())))?;
+            let written = restrict_permissions(path).and_then(|()| {
+                file.write_all(bytes).map_err(|e| {
+                    Error::Manifest(format!("failed to write {}: {e}", path.display()))
+                })
+            });
+            if let Err(e) = written {
+                drop(file);
+                let _ = fs::remove_file(path);
+                return Err(e);
+            }
             file.sync_all().ok();
             Ok(true)
         }
+        Err(e) => Err(Error::Manifest(format!(
+            "failed to link {}: {e}",
+            path.display()
+        ))),
     }
 }
 
@@ -939,10 +1002,15 @@ mod tests {
         let confirmed = make_key();
         let unconfirmed = make_key();
 
-        let err = pin_or_load_with(host, &unconfirmed, || {
-            assert!(load_pinned(host).unwrap().is_none());
-            rotate_confirmed(host, &confirmed, &fingerprint(&confirmed)).unwrap();
-        })
+        let err = pin_or_load_with(
+            host,
+            &unconfirmed,
+            || {
+                assert!(load_pinned(host).unwrap().is_none());
+                rotate_confirmed(host, &confirmed, &fingerprint(&confirmed)).unwrap();
+            },
+            || {},
+        )
         .unwrap_err();
 
         assert!(matches!(err, Error::TrustViolation { .. }), "{err:?}");
@@ -957,9 +1025,14 @@ mod tests {
         let _home = temp_home();
         let host = "test.example";
         let key = make_key();
-        let pinned = pin_or_load_with(host, &key, || {
-            create_pin_if_absent(host, &key, None).unwrap();
-        })
+        let pinned = pin_or_load_with(
+            host,
+            &key,
+            || {
+                create_pin_if_absent(host, &key, false, || {}).unwrap();
+            },
+            || {},
+        )
         .unwrap();
         assert_eq!(pinned.key, key);
     }
@@ -1028,5 +1101,52 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"first");
         let leftovers = fs::read_dir(dir.path()).unwrap().count();
         assert_eq!(leftovers, 1, "staging files left behind");
+    }
+
+    /// A first use that won the link, then a confirmed rotation replaced
+    /// that pin before the first use wrote its sidecar: the confirmed pin
+    /// and its sidecar survive, and the first use is a mismatch, not a
+    /// success under a key it was never offered.
+    #[test]
+    fn a_rotation_after_a_first_use_link_keeps_its_pin_and_sidecar() {
+        let _home = temp_home();
+        let host = "test.example";
+        let confirmed = make_key();
+        let unconfirmed = make_key();
+
+        let err = pin_or_load_with(
+            host,
+            &unconfirmed,
+            || {},
+            || {
+                rotate_confirmed(host, &confirmed, &fingerprint(&confirmed)).unwrap();
+            },
+        )
+        .unwrap_err();
+
+        assert!(matches!(err, Error::TrustViolation { .. }), "{err:?}");
+        assert_eq!(load_pinned(host).unwrap().unwrap().key, confirmed);
+        let sidecar: TrustMetadata =
+            serde_json::from_str(&fs::read_to_string(dirs::trust_meta_path(host)).unwrap())
+                .unwrap();
+        assert_eq!(sidecar.fingerprint, fingerprint(&confirmed));
+    }
+
+    /// A lock is removed only by its owner: after a held lock is deleted by
+    /// hand and retaken, dropping the first guard leaves the second in place.
+    #[test]
+    fn a_lock_guard_never_removes_another_owners_lock() {
+        let _home = temp_home();
+        let host = "test.example";
+        let first = RotationLock::acquire(host).unwrap();
+        fs::remove_file(&first.path).unwrap();
+        let second = RotationLock::acquire(host).unwrap();
+        drop(first);
+        assert!(
+            second.path.exists(),
+            "the first guard removed the second's lock"
+        );
+        drop(second);
+        assert!(!dirs::trust_dir().join(format!("{host}.lock")).exists());
     }
 }
