@@ -114,14 +114,14 @@ pub fn discover_all() -> Vec<PythonInfo> {
         if cfg!(windows) && is_windows_store_path(&path) {
             continue;
         }
-        if let Some(version) = probe_version(&path) {
-            if meets_minimum(version) {
-                found.push(PythonInfo {
-                    path,
-                    version,
-                    source,
-                });
-            }
+        if let Some(version) = probe_version(&path)
+            && meets_minimum(version)
+        {
+            found.push(PythonInfo {
+                path,
+                version,
+                source,
+            });
         }
     }
     found

@@ -84,10 +84,10 @@ pub fn background_check() {
     // Check for launcher self-update first (higher priority).
     // Skip for Homebrew installs — replacing a Cellar binary breaks brew integrity.
     // Homebrew users get launcher updates via `brew upgrade huitzo` instead.
-    if !is_homebrew_install() {
-        if let Some(latest) = check_launcher_version() {
-            m.pending_update = Some(stage(m.pending_update.take(), "launcher", latest));
-        }
+    if !is_homebrew_install()
+        && let Some(latest) = check_launcher_version()
+    {
+        m.pending_update = Some(stage(m.pending_update.take(), "launcher", latest));
     }
 
     // A staged launcher update takes precedence: it is the one that can change
@@ -99,12 +99,11 @@ pub fn background_check() {
         .pending_update
         .as_ref()
         .is_some_and(|p| p.kind == "launcher");
-    if !launcher_staged {
-        if let Some(latest) = download::check_cli_release_version() {
-            if version_is_newer(&latest, &m.huitzo_version) {
-                m.pending_update = Some(stage(m.pending_update.take(), "wheel", latest));
-            }
-        }
+    if !launcher_staged
+        && let Some(latest) = download::check_cli_release_version()
+        && version_is_newer(&latest, &m.huitzo_version)
+    {
+        m.pending_update = Some(stage(m.pending_update.take(), "wheel", latest));
     }
 
     m.last_update_check = manifest::now_secs();

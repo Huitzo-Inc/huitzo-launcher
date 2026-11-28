@@ -44,9 +44,9 @@
 //!   a `TrustViolation`. So a TOFU writer that checked "no pin" and then
 //!   stalled cannot clobber a pin a confirmed rotation wrote meanwhile.
 //! * **Rotation is a compare-and-swap.** [`rotate_confirmed`] remembers the
-//!   pin it read, then takes the host's rotation lock (`<host>.lock`,
-//!   created exclusively), re-reads the pin, and replaces it only if it is
-//!   still that pin. Otherwise it refuses and asks for the command again.
+//!   pin it read, then takes the host's trust lock (an OS lock on
+//!   `<host>.lock`, see [`RotationLock`]), re-reads the pin, and replaces it
+//!   only if it is still that pin. Otherwise it refuses and asks for the command again.
 //!   Under the lock the only other writer is a first-use TOFU, which cannot
 //!   replace an existing pin and writes its sidecar under the same lock,
 //!   only while the pin is still its key.
@@ -55,8 +55,8 @@
 //! only lose a whole write, never interleave one. `load_pinned` treats the
 //! pubkey file as the authority and recomputes the sidecar's fingerprint
 //! from it. A process killed mid-write may leave a `<file>.<pid>.<n>.tmp`
-//! staging file (or, during a rotation, `<host>.lock`) behind; nothing ever
-//! reads the staging files, and the lock refusal names its path.
+//! staging file behind; nothing ever reads those. It never leaves a held
+//! lock behind: the OS releases the lock when the process ends.
 
 use std::fs;
 use std::io::Write;
@@ -436,57 +436,48 @@ fn rotate_confirmed_with(
     Ok(RotateOutcome::Rotated { previous })
 }
 
-/// The per-host trust lock: `<host>.lock` in the trust directory, created
-/// exclusively. It holds an owner token, and `Drop` removes it only while it
-/// still holds that token, so a process never removes a lock another one
-/// took after this one's was deleted by hand.
+/// The per-host trust lock: an exclusive OS lock (`flock` / `LockFileEx`)
+/// held on an open handle to `<host>.lock` in the trust directory.
+///
+/// The file itself is never deleted, so releasing the lock is just closing
+/// the handle: no path-based check-then-delete, nothing a release can do to
+/// a lock another process holds. The OS drops the lock when the owning
+/// process ends, so a killed launcher leaves no stale lock behind.
 struct RotationLock {
-    path: std::path::PathBuf,
-    token: String,
+    _file: fs::File,
 }
 
 impl RotationLock {
-    /// How long to wait for another rotation of the same host to finish.
+    /// How long to wait for another holder of the same host's lock.
     const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
     fn acquire(host: &str) -> Result<Self, Error> {
         ensure_trust_dir()?;
         let path = dirs::trust_dir().join(format!("{host}.lock"));
-        let token = format!("{}:{}", std::process::id(), now_nanos());
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|e| Error::Manifest(format!("failed to open {}: {e}", path.display())))?;
         let deadline = std::time::Instant::now() + Self::WAIT;
         loop {
-            match fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(mut file) => {
-                    // A lock without its token could never be released by its
-                    // owner, so a failed token write gives the lock up at once.
-                    if let Err(e) = file.write_all(token.as_bytes()) {
-                        drop(file);
-                        let _ = fs::remove_file(&path);
-                        return Err(Error::Manifest(format!(
-                            "failed to write {}: {e}",
-                            path.display()
-                        )));
-                    }
-                    let _ = file.sync_all();
-                    return Ok(Self { path, token });
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            match file.try_lock() {
+                Ok(()) => return Ok(Self { _file: file }),
+                Err(fs::TryLockError::WouldBlock) => {
                     if std::time::Instant::now() >= deadline {
                         return Err(Error::TrustRotate(format!(
-                            "another rotation of {host} holds {}; if none is running, \
-                             delete that file and run the command again",
+                            "another launcher process is changing the pin for {host} \
+                             (it holds the lock on {}); run the command again once it \
+                             has finished",
                             path.display()
                         )));
                     }
                     std::thread::sleep(std::time::Duration::from_millis(100));
                 }
-                Err(e) => {
+                Err(fs::TryLockError::Error(e)) => {
                     return Err(Error::Manifest(format!(
-                        "failed to create {}: {e}",
+                        "failed to lock {}: {e}",
                         path.display()
                     )));
                 }
@@ -495,21 +486,24 @@ impl RotationLock {
     }
 }
 
-impl Drop for RotationLock {
-    fn drop(&mut self) {
-        if fs::read_to_string(&self.path).is_ok_and(|held| held == self.token) {
-            let _ = fs::remove_file(&self.path);
-        }
+/// Record `api_url` as the base URL of the deployment whose capability
+/// document just verified under its pin (scheme, host, port and path, as
+/// configured). Written atomically; independent of the launcher manifest,
+/// which a local-CLI install never creates.
+pub fn record_deployment_url(api_url: &str) -> Result<(), Error> {
+    let path = dirs::active_deployment_url_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| Error::Manifest(format!("failed to create {}: {e}", parent.display())))?;
     }
+    write_atomic(&path, api_url.trim().as_bytes())
 }
 
-/// Nanoseconds since the epoch, for a lock owner token (0 on a clock error).
-fn now_nanos() -> u128 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or_default()
+/// The base URL [`record_deployment_url`] last recorded, if any.
+pub fn recorded_deployment_url() -> Option<String> {
+    let raw = fs::read_to_string(dirs::active_deployment_url_path()).ok()?;
+    let url = raw.trim();
+    (!url.is_empty()).then(|| url.to_string())
 }
 
 /// Extract the canonical host (`example.com` or `example.com:8443`) from a
@@ -525,10 +519,8 @@ pub fn canonical_host(api_url: &str) -> Result<String, Error> {
         (_, Some(_)) => true,
         (_, None) => false,
     };
-    if needs_port {
-        if let Some(port) = parsed.port() {
-            return Ok(format!("{host}:{port}"));
-        }
+    if needs_port && let Some(port) = parsed.port() {
+        return Ok(format!("{host}:{port}"));
     }
     Ok(host.to_string())
 }
@@ -1141,21 +1133,50 @@ mod tests {
         assert_eq!(sidecar.fingerprint, fingerprint(&confirmed));
     }
 
-    /// A lock is removed only by its owner: after a held lock is deleted by
-    /// hand and retaken, dropping the first guard leaves the second in place.
+    fn lock_is_free(host: &str) -> bool {
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(dirs::trust_dir().join(format!("{host}.lock")))
+            .unwrap();
+        // Dropping the probe handle releases the probe's own lock.
+        file.try_lock().is_ok()
+    }
+
+    /// Ruling round 2, item 1: releasing a lock never affects another
+    /// owner's. The lock file is deleted and recreated by another owner
+    /// while the first still holds its handle; when the first releases, the
+    /// new owner's lock survives.
+    #[cfg(unix)] // Windows refuses to delete a file that is open.
     #[test]
-    fn a_lock_guard_never_removes_another_owners_lock() {
+    fn releasing_a_lock_never_releases_another_owners_lock() {
         let _home = temp_home();
         let host = "test.example";
         let first = RotationLock::acquire(host).unwrap();
-        fs::remove_file(&first.path).unwrap();
+        fs::remove_file(dirs::trust_dir().join(format!("{host}.lock"))).unwrap();
         let second = RotationLock::acquire(host).unwrap();
         drop(first);
         assert!(
-            second.path.exists(),
-            "the first guard removed the second's lock"
+            !lock_is_free(host),
+            "releasing the first lock released the second owner's"
+        );
+        assert!(
+            dirs::trust_dir().join(format!("{host}.lock")).exists(),
+            "the release deleted the second owner's lock file"
         );
         drop(second);
-        assert!(!dirs::trust_dir().join(format!("{host}.lock")).exists());
+        assert!(lock_is_free(host));
+    }
+
+    /// The lock is exclusive while held and free again once released, with
+    /// no file to clean up (the OS lock dies with its handle or process).
+    #[test]
+    fn the_lock_is_exclusive_and_released_with_its_handle() {
+        let _home = temp_home();
+        let host = "test.example";
+        let held = RotationLock::acquire(host).unwrap();
+        assert!(!lock_is_free(host));
+        drop(held);
+        assert!(lock_is_free(host));
+        let _again = RotationLock::acquire(host).unwrap();
     }
 }

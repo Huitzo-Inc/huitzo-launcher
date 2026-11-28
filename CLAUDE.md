@@ -11,7 +11,7 @@ A lightweight Rust binary (~3-5 MB) that manages the Huitzo CLI's Python environ
 
 | Component | Version | Notes |
 |-----------|---------|-------|
-| Rust | edition 2024, MSRV 1.85 | Stable channel |
+| Rust | edition 2024, MSRV 1.89 | Stable channel |
 | serde | 1 | JSON serialization (derive) |
 | ureq | 3 | HTTP client (minimal, no async runtime) |
 | ed25519-dalek | 2 | Capability-report and SDK-bundle signature verification (`capabilities.rs`, `bundle.rs`) — not the release manifest |

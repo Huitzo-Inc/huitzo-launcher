@@ -74,12 +74,6 @@ pub struct Manifest {
     /// v3+: host of the deployment whose bundle is currently active.
     #[serde(default)]
     pub active_deployment: Option<String>,
-    /// Base URL (scheme, host, port and path) of the active deployment, as
-    /// last verified under its pin. `--launcher-trust-rotate` uses it when no
-    /// capability refresh is pending, so a deployment served under a path
-    /// prefix is reached exactly where it lives (huitzo#2369).
-    #[serde(default)]
-    pub active_deployment_url: Option<String>,
     /// v3+: cached capability document for the active deployment.
     #[serde(default)]
     pub capability_cache: Option<CapabilityCache>,
@@ -175,7 +169,6 @@ mod tests {
             install_source: Some("github_release".to_string()),
             wheel_platform: Some("linux_x86_64".to_string()),
             active_deployment: Some("huitzo.ai".to_string()),
-            active_deployment_url: Some("https://huitzo.ai".to_string()),
             capability_cache: Some(CapabilityCache {
                 deployment: "huitzo.ai".to_string(),
                 sdk_version: "0.5.2".to_string(),
@@ -268,7 +261,6 @@ mod tests {
             install_source: None,
             wheel_platform: None,
             active_deployment: None,
-            active_deployment_url: None,
             capability_cache: None,
         };
         assert!(needs_update_check(&manifest));
@@ -288,7 +280,6 @@ mod tests {
             install_source: None,
             wheel_platform: None,
             active_deployment: None,
-            active_deployment_url: None,
             capability_cache: None,
         };
         assert!(!needs_update_check(&manifest));

@@ -107,9 +107,9 @@ impl Blocked {
         cmd
     }
 
-    /// A launcher manifest recording `url` (if any) as the active
-    /// deployment's base URL.
-    fn write_manifest(&self, url: Option<&str>) {
+    /// A launcher manifest that names the active deployment by host only,
+    /// as the managed install writes it.
+    fn write_manifest(&self) {
         let manifest = serde_json::json!({
             "schema_version": 3,
             "python_path": "",
@@ -120,15 +120,20 @@ impl Blocked {
             "pending_update": null,
             "created_at": 0,
             "active_deployment": self.host,
-            "active_deployment_url": url,
         });
         std::fs::write(self.home.path().join("manifest.json"), manifest.to_string()).unwrap();
     }
 
+    fn record_url(&self, url: &str) {
+        std::fs::write(self.home.path().join("active-deployment-url"), url).unwrap();
+    }
+
     fn recorded_url(&self) -> Option<String> {
-        let raw = std::fs::read_to_string(self.home.path().join("manifest.json")).unwrap();
-        let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        value["active_deployment_url"].as_str().map(str::to_string)
+        std::fs::read_to_string(self.home.path().join("active-deployment-url")).ok()
+    }
+
+    fn remove_marker(&self) {
+        std::fs::remove_file(self.home.path().join(".needs-capability-refresh")).unwrap();
     }
 
     fn pinned(&self) -> Vec<u8> {
@@ -275,7 +280,7 @@ fn an_ordinary_command_from_the_blocked_state_exits_77_without_exec() {
 #[test]
 fn marker_free_rotation_uses_the_recorded_url_with_its_path() {
     let b = blocked_at("/hub", false);
-    b.write_manifest(Some(&b.base_url));
+    b.record_url(&b.base_url);
     let fpr = b.new_fingerprint();
     let out = b.run(
         Path::new(BIN),
@@ -286,11 +291,12 @@ fn marker_free_rotation_uses_the_recorded_url_with_its_path() {
     assert_eq!(b.pinned(), b.new.verifying_key().as_bytes());
 }
 
-/// No recorded URL and no marker: refused, nothing fetched, no guess.
+/// No recorded URL and no marker: refused, nothing fetched, and the host the
+/// manifest names is not turned into a guessed URL.
 #[test]
 fn marker_free_rotation_without_a_recorded_url_is_refused() {
     let b = blocked_at("/hub", false);
-    b.write_manifest(None);
+    b.write_manifest();
     let fpr = b.new_fingerprint();
     let out = b.run(
         Path::new(BIN),
@@ -303,12 +309,14 @@ fn marker_free_rotation_without_a_recorded_url_is_refused() {
     assert_eq!(b.pinned(), b.old.verifying_key().as_bytes());
 }
 
-/// The refresh records the base URL that verified under the pin, path
-/// prefix included, even when bundle staging then fails.
+/// Ruling round 2, item 2: on a local-CLI install there is no launcher
+/// manifest. A verified refresh still records the deployment's base URL
+/// (path prefix included, even when bundle staging then fails), and a later
+/// marker-free rotation reaches the deployment through it.
 #[test]
-fn a_verified_refresh_records_the_deployment_url() {
+fn without_a_manifest_a_verified_refresh_records_the_url_for_marker_free_rotation() {
     let b = blocked_at("/hub", true);
-    b.write_manifest(None);
+    assert!(!b.home.path().join("manifest.json").exists());
     let fpr = b.new_fingerprint();
     let out = b.run(
         Path::new(BIN),
@@ -318,4 +326,17 @@ fn a_verified_refresh_records_the_deployment_url() {
     // One fetch for the rotation, one for the refresh it unblocked.
     assert_eq!(b.capability_fetches(), 2);
     assert_eq!(b.recorded_url().as_deref(), Some(b.base_url.as_str()));
+    assert!(!b.home.path().join("manifest.json").exists());
+
+    // No refresh pending any more: the rotation finds the deployment, under
+    // its /hub prefix, through the recorded URL alone.
+    b.remove_marker();
+    let out = b.run(
+        Path::new(BIN),
+        &["--launcher-trust-rotate", "--fingerprint", &fpr],
+    );
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(err.contains("nothing to rotate"), "{err}");
+    assert_eq!(b.capability_fetches(), 3);
 }

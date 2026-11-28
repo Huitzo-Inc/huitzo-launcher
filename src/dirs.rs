@@ -99,6 +99,13 @@ pub fn pinned_key_path(host: &str) -> PathBuf {
     trust_dir().join(format!("{host}.pubkey"))
 }
 
+/// The base URL of the deployment last verified under its pin
+/// (`<huitzo_home>/active-deployment-url`). Written by the capability
+/// refresh, read by a marker-free `--launcher-trust-rotate`.
+pub fn active_deployment_url_path() -> PathBuf {
+    huitzo_home().join("active-deployment-url")
+}
+
 /// Returns the trust metadata sidecar path for a given deployment host.
 pub fn trust_meta_path(host: &str) -> PathBuf {
     trust_dir().join(format!("{host}.json"))

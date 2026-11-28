@@ -276,7 +276,6 @@ fn write_manifest(pending: Option<PendingUpdate>) {
         install_source: Some("github_release".to_string()),
         wheel_platform: Some("linux-x86_64".to_string()),
         active_deployment: None,
-        active_deployment_url: None,
         capability_cache: None,
     })
     .unwrap();

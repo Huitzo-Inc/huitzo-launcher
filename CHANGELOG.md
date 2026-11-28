@@ -40,14 +40,19 @@ Threat model: an on-path attacker who holds a deployment's old signing key.
   offers a value `--fingerprint` would accept.
 - With no capability refresh pending, `--launcher-trust-rotate` targets the
   deployment's base URL as last verified under its pin (recorded in
-  `manifest.json` as `active_deployment_url`, path prefix included). It never
-  rebuilds a URL from the bare host; with nothing recorded it asks for
+  `~/.huitzo/active-deployment-url`, path prefix included, by every verified
+  refresh, including on a local-CLI install with no launcher manifest). It
+  never rebuilds a URL from the bare host; with nothing recorded it asks for
   `huitzo login` first.
 - **Concurrent trust writes cannot replace a confirmed pin.** A first-contact
   pin is created link-if-absent and never overwrites an existing one (a
   process that lost the race compares against the winner: same key is fine,
   different is a trust mismatch). A rotation is a compare-and-swap against the
-  pin it read, under a per-host `<host>.lock` in the trust directory.
+  pin it read, under a per-host OS lock (`flock` / `LockFileEx`) held on
+  `<host>.lock` in the trust directory. The lock file is never deleted, and
+  the OS releases the lock when its process ends, so a killed launcher leaves
+  no stale lock.
+- Minimum supported Rust version is now 1.89 (`File::lock`).
 - `huitzo ext trust-rotate` reaches the CLI even with a capability refresh
   pending, so the CLI's own checked rotation is usable from the blocked state.
 - Key fingerprints are displayed in the CLI's form,
