@@ -38,6 +38,16 @@ Threat model: an on-path attacker who holds a deployment's old signing key.
   shows no link. It shows only the pinned fingerprint: the served key's
   fingerprint is no longer printed, so the screen an attacker causes never
   offers a value `--fingerprint` would accept.
+- With no capability refresh pending, `--launcher-trust-rotate` targets the
+  deployment's base URL as last verified under its pin (recorded in
+  `manifest.json` as `active_deployment_url`, path prefix included). It never
+  rebuilds a URL from the bare host; with nothing recorded it asks for
+  `huitzo login` first.
+- **Concurrent trust writes cannot replace a confirmed pin.** A first-contact
+  pin is created link-if-absent and never overwrites an existing one (a
+  process that lost the race compares against the winner: same key is fine,
+  different is a trust mismatch). A rotation is a compare-and-swap against the
+  pin it read, under a per-host `<host>.lock` in the trust directory.
 - `huitzo ext trust-rotate` reaches the CLI even with a capability refresh
   pending, so the CLI's own checked rotation is usable from the blocked state.
 - Key fingerprints are displayed in the CLI's form,

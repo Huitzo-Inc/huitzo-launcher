@@ -138,9 +138,9 @@ fn fingerprint_arg(args: &[String]) -> Option<String> {
 
 /// The deployment `--launcher-trust-rotate` acts on: the one a pending
 /// capability refresh names (the state a trust mismatch blocks), else the
-/// launcher's active deployment. The manifest records only the host, so that
-/// fallback assumes https; a plain-http local deployment is reached through
-/// the marker that `huitzo login` / `huitzo config set api_url` write.
+/// base URL of the active deployment as last verified under its pin
+/// (`manifest.active_deployment_url`, path prefix included). Nothing is
+/// rebuilt from a bare host.
 fn rotation_target() -> Result<String, Error> {
     if let Ok(marked) = std::fs::read_to_string(dirs::capability_refresh_marker()) {
         let marked = marked.trim();
@@ -149,10 +149,13 @@ fn rotation_target() -> Result<String, Error> {
         }
     }
     manifest::load()
-        .and_then(|m| m.active_deployment)
-        .map(|host| format!("https://{host}"))
+        .and_then(|m| m.active_deployment_url)
         .ok_or_else(|| {
-            Error::TrustRotate("no deployment is configured; run `huitzo login` first".to_string())
+            Error::TrustRotate(
+                "no deployment URL is recorded; run `huitzo login` (or \
+                 `huitzo config set api_url <url>`) and then this command again"
+                    .to_string(),
+            )
         })
 }
 
@@ -273,6 +276,14 @@ fn refresh_capabilities_if_needed() -> bool {
     eprintln!("Refreshing capabilities for {host}...");
     match capabilities::fetch_and_verify(&api_url, &host) {
         Ok((doc, pinned)) => {
+            // The document verified under the pin: this base URL is the
+            // deployment's, path prefix included. Recorded before the bundle
+            // is staged, so `--launcher-trust-rotate` can find the deployment
+            // even if staging fails.
+            if let Some(mut m) = manifest::load() {
+                m.active_deployment_url = Some(api_url.clone());
+                let _ = manifest::save(&m);
+            }
             // Verification succeeded; stage the bundle on disk.
             if let Err(e) = bundle::stage_bundle(&host, &doc, &pinned.key) {
                 if matches!(e, Error::BundleVerify { .. }) {
@@ -650,6 +661,7 @@ fn bootstrap() -> Result<(), Error> {
         install_source: Some(provenance.install_source),
         wheel_platform: Some(provenance.wheel_platform),
         active_deployment: None,
+        active_deployment_url: None,
         capability_cache: None,
     })?;
 
@@ -994,6 +1006,7 @@ impl Manifest {
             install_source: self.install_source.clone(),
             wheel_platform: self.wheel_platform.clone(),
             active_deployment: self.active_deployment.clone(),
+            active_deployment_url: self.active_deployment_url.clone(),
             capability_cache: None,
         }
     }

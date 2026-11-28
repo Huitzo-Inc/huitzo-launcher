@@ -34,12 +34,28 @@
 //!
 //! ## Concurrency
 //!
-//! Trust files are read, decided on, and written without an inter-process
-//! lock. Each file is written atomically under its own staging name, so a
-//! race can only lose a whole write, never interleave one. `load_pinned`
-//! treats the pubkey file as the authority and recomputes the sidecar's
-//! fingerprint from it. A process killed mid-write may leave a
-//! `<file>.<pid>.tmp` staging file behind; nothing ever reads those.
+//! Several launcher processes may resolve trust for one host at once. Two
+//! rules keep an unconfirmed key from ever replacing a pin:
+//!
+//! * **First use never overwrites.** A TOFU pin is created link-if-absent:
+//!   the key is staged under a private name and hard-linked into place,
+//!   which fails if any pin already exists. A process that lost the race
+//!   reloads the pin and compares: the same key is fine, a different one is
+//!   a `TrustViolation`. So a TOFU writer that checked "no pin" and then
+//!   stalled cannot clobber a pin a confirmed rotation wrote meanwhile.
+//! * **Rotation is a compare-and-swap.** [`rotate_confirmed`] remembers the
+//!   pin it read, then takes the host's rotation lock (`<host>.lock`,
+//!   created exclusively), re-reads the pin, and replaces it only if it is
+//!   still that pin. Otherwise it refuses and asks for the command again.
+//!   Under the lock the only other writer is a first-use TOFU, which cannot
+//!   replace an existing pin.
+//!
+//! Every file is written whole under its own staging name, so a race can
+//! only lose a whole write, never interleave one. `load_pinned` treats the
+//! pubkey file as the authority and recomputes the sidecar's fingerprint
+//! from it. A process killed mid-write may leave a `<file>.<pid>.<n>.tmp`
+//! staging file (or, during a rotation, `<host>.lock`) behind; nothing ever
+//! reads the staging files, and the lock refusal names its path.
 
 use std::fs;
 use std::io::Write;
@@ -212,34 +228,36 @@ pub fn load_pinned(host: &str) -> Result<Option<PinnedKey>, Error> {
     }))
 }
 
-/// Pin `key` for `host`, writing the raw pubkey + metadata sidecar atomically.
+/// Create `host`'s pin for `key` only if no pin exists (link-if-absent).
 ///
-/// Existing trust files for the host are overwritten, so the only callers
-/// are a TOFU first contact ([`pin_or_load`] with nothing pinned) and a
-/// fingerprint-confirmed rotation ([`rotate_confirmed`]).
-fn pin(host: &str, key: &VerifyingKey, first_seen: Option<String>) -> Result<PinnedKey, Error> {
-    write_pinned_key(host, key)?;
+/// `Ok(true)`: this call created the pin and wrote its sidecar.
+/// `Ok(false)`: a pin already existed; nothing was written.
+fn create_pin_if_absent(
+    host: &str,
+    key: &VerifyingKey,
+    first_seen: Option<String>,
+) -> Result<bool, Error> {
+    ensure_trust_dir()?;
+    if !create_new_atomic(&dirs::pinned_key_path(host), key.as_bytes())? {
+        return Ok(false);
+    }
+    write_pin_metadata(host, key, first_seen)?;
+    Ok(true)
+}
 
+/// Write the sidecar describing `key` as `host`'s pin.
+fn write_pin_metadata(
+    host: &str,
+    key: &VerifyingKey,
+    first_seen: Option<String>,
+) -> Result<TrustMetadata, Error> {
     let metadata = TrustMetadata {
         fingerprint: fingerprint(key),
         first_seen: first_seen.unwrap_or_else(now_iso8601),
         issuer: host.to_string(),
     };
     write_metadata(host, &metadata)?;
-
-    Ok(PinnedKey {
-        host: host.to_string(),
-        key: *key,
-        metadata,
-    })
-}
-
-/// Persist the raw 32-byte pinned key for `host`, atomically and mode-0600.
-fn write_pinned_key(host: &str, key: &VerifyingKey) -> Result<(), Error> {
-    ensure_trust_dir()?;
-    let key_path = dirs::pinned_key_path(host);
-    write_atomic(&key_path, key.as_bytes())?;
-    restrict_permissions(&key_path)
+    Ok(metadata)
 }
 
 /// Persist the trust sidecar for `host`, atomically and mode-0600.
@@ -269,11 +287,34 @@ fn ensure_trust_dir() -> Result<(), Error> {
 /// * Otherwise → `TrustViolation`. Nothing here, and nothing in the
 ///   document, can move an existing pin; see [`rotate_confirmed`].
 pub fn pin_or_load(host: &str, advertised: &VerifyingKey) -> Result<PinnedKey, Error> {
-    let Some(existing) = load_pinned(host)? else {
-        eprintln!("Pinning new signing key for {host}");
-        let pinned = pin(host, advertised, None)?;
-        eprintln!("  fingerprint: {}", pinned.metadata.fingerprint);
-        return Ok(pinned);
+    pin_or_load_with(host, advertised, || {})
+}
+
+/// [`pin_or_load`], with `before_first_write` run between the "no pin yet"
+/// check and the first-use write: the window a concurrent writer can use.
+/// Tests drive it to interleave a rotation there deterministically.
+fn pin_or_load_with(
+    host: &str,
+    advertised: &VerifyingKey,
+    before_first_write: impl FnOnce(),
+) -> Result<PinnedKey, Error> {
+    let existing = match load_pinned(host)? {
+        Some(existing) => existing,
+        None => {
+            before_first_write();
+            if create_pin_if_absent(host, advertised, None)? {
+                eprintln!("Pinning new signing key for {host}");
+                let pinned = load_pinned(host)?.ok_or_else(|| {
+                    Error::Manifest(format!("the new pin for {host} disappeared"))
+                })?;
+                eprintln!("  fingerprint: {}", pinned.metadata.fingerprint);
+                return Ok(pinned);
+            }
+            // Another writer created the pin first: decide against it.
+            load_pinned(host)?.ok_or_else(|| {
+                Error::Manifest(format!("the pin for {host} disappeared while pinning"))
+            })?
+        }
     };
 
     if existing.key.as_bytes() == advertised.as_bytes() {
@@ -300,6 +341,18 @@ pub fn rotate_confirmed(
     advertised: &VerifyingKey,
     expected: &str,
 ) -> Result<RotateOutcome, Error> {
+    rotate_confirmed_with(host, advertised, expected, || {})
+}
+
+/// [`rotate_confirmed`], with `before_swap` run between reading the pin and
+/// the compare-and-swap that replaces it. Tests drive it to interleave a
+/// concurrent writer deterministically.
+fn rotate_confirmed_with(
+    host: &str,
+    advertised: &VerifyingKey,
+    expected: &str,
+    before_swap: impl FnOnce(),
+) -> Result<RotateOutcome, Error> {
     if expected.trim().is_empty() {
         return Err(Error::FingerprintRequired);
     }
@@ -316,12 +369,95 @@ pub fn rotate_confirmed(
     }
     // first_seen describes the trust relationship with the deployment, not
     // the key, so it survives the rotation.
-    let (previous, first_seen) = match existing {
-        Some(e) => (Some(e.metadata.fingerprint), Some(e.metadata.first_seen)),
-        None => (None, None),
+    let (read_key, previous, first_seen) = match existing {
+        Some(e) => (
+            Some(e.key),
+            Some(e.metadata.fingerprint),
+            Some(e.metadata.first_seen),
+        ),
+        None => (None, None, None),
     };
-    pin(host, advertised, first_seen)?;
+    before_swap();
+
+    let _lock = RotationLock::acquire(host)?;
+    let changed = || {
+        Error::TrustRotate(format!(
+            "the pinned key for {host} changed while rotating; nothing was replaced. \
+             Run the same command again."
+        ))
+    };
+    match read_key {
+        None => {
+            if !create_pin_if_absent(host, advertised, None)? {
+                // A first-use pin appeared since the read. Unconfirmed or
+                // not, it is not the pin the user's confirmation was made
+                // against, so it is not replaced here.
+                return match load_pinned(host)? {
+                    Some(now) if now.key == *advertised => Ok(RotateOutcome::AlreadyPinned),
+                    _ => Err(changed()),
+                };
+            }
+        }
+        Some(read_key) => {
+            let current = load_pinned(host)?.map(|p| p.key);
+            if current != Some(read_key) {
+                return Err(changed());
+            }
+            ensure_trust_dir()?;
+            let key_path = dirs::pinned_key_path(host);
+            write_atomic(&key_path, advertised.as_bytes())?;
+            write_pin_metadata(host, advertised, first_seen)?;
+        }
+    }
     Ok(RotateOutcome::Rotated { previous })
+}
+
+/// The per-host rotation lock: `<host>.lock` in the trust directory,
+/// created exclusively and removed on drop.
+struct RotationLock {
+    path: std::path::PathBuf,
+}
+
+impl RotationLock {
+    /// How long to wait for another rotation of the same host to finish.
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+    fn acquire(host: &str) -> Result<Self, Error> {
+        ensure_trust_dir()?;
+        let path = dirs::trust_dir().join(format!("{host}.lock"));
+        let deadline = std::time::Instant::now() + Self::WAIT;
+        loop {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(_) => return Ok(Self { path }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(Error::TrustRotate(format!(
+                            "another rotation of {host} holds {}; if none is running, \
+                             delete that file and run the command again",
+                            path.display()
+                        )));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                Err(e) => {
+                    return Err(Error::Manifest(format!(
+                        "failed to create {}: {e}",
+                        path.display()
+                    )));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for RotationLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
 }
 
 /// Extract the canonical host (`example.com` or `example.com:8443`) from a
@@ -345,39 +481,94 @@ pub fn canonical_host(api_url: &str) -> Result<String, Error> {
     Ok(host.to_string())
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), Error> {
-    // The staging name APPENDS `.<pid>.tmp` rather than replacing the
-    // extension. `with_extension("tmp")` would map both `<host>.pubkey` and
-    // `<host>.json` onto the same `<host>.tmp`, so the two writes for one
-    // host could clobber each other's staging file; the pid additionally
-    // keeps concurrent launcher processes off each other's. The error path
-    // below unlinks the staging file, but a process killed outright leaves
-    // one behind — inert, since nothing ever reads `.tmp`.
+/// Write `bytes` to a fresh, private staging file next to `path` and
+/// return its name. Mode 0600 is set before the content is written.
+///
+/// The staging name APPENDS `.<pid>.<n>.tmp` rather than replacing the
+/// extension: `with_extension("tmp")` would map both `<host>.pubkey` and
+/// `<host>.json` onto one `<host>.tmp`. The pid keeps concurrent launcher
+/// processes apart and the counter keeps writes within one process apart.
+/// On error the staging file is removed; a process killed outright leaves
+/// one behind, inert, since nothing ever reads `.tmp`.
+fn stage(path: &Path, bytes: &[u8]) -> Result<std::path::PathBuf, Error> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
     let name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
         Error::Manifest(format!("trust path {} has no file name", path.display()))
     })?;
-    let tmp = path.with_file_name(format!("{name}.{}.tmp", std::process::id()));
-
+    let tmp = path.with_file_name(format!(
+        "{name}.{}.{}.tmp",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
     let result = (|| -> Result<(), Error> {
-        let mut file = fs::File::create(&tmp)
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
             .map_err(|e| Error::Manifest(format!("failed to create {}: {e}", tmp.display())))?;
+        restrict_permissions(&tmp)?;
         file.write_all(bytes)
             .map_err(|e| Error::Manifest(format!("failed to write {}: {e}", tmp.display())))?;
         file.sync_all().ok();
-        drop(file);
-        fs::rename(&tmp, path).map_err(|e| {
-            Error::Manifest(format!(
-                "failed to rename {} → {}: {e}",
-                tmp.display(),
-                path.display()
-            ))
-        })
+        Ok(())
     })();
-    if result.is_err() {
-        // Never leave a half-written staging file behind.
+    if let Err(e) = result {
         let _ = fs::remove_file(&tmp);
+        return Err(e);
     }
-    result
+    Ok(tmp)
+}
+
+/// Replace `path` with `bytes` atomically (stage, then rename over).
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+    let tmp = stage(path, bytes)?;
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        Error::Manifest(format!(
+            "failed to rename {} → {}: {e}",
+            tmp.display(),
+            path.display()
+        ))
+    })
+}
+
+/// Create `path` holding `bytes` only if it does not exist, atomically.
+///
+/// The content is staged, then hard-linked into place: the link fails if
+/// `path` exists, so this never replaces a file and a reader never sees a
+/// partial one. `Ok(false)` means `path` already existed. On a filesystem
+/// without hard links it falls back to an exclusive create of `path`
+/// itself, which still never replaces a file.
+fn create_new_atomic(path: &Path, bytes: &[u8]) -> Result<bool, Error> {
+    let tmp = stage(path, bytes)?;
+    let linked = fs::hard_link(&tmp, path);
+    let _ = fs::remove_file(&tmp);
+    match linked {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(_) => {
+            let mut file = match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+            {
+                Ok(file) => file,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+                Err(e) => {
+                    return Err(Error::Manifest(format!(
+                        "failed to create {}: {e}",
+                        path.display()
+                    )));
+                }
+            };
+            restrict_permissions(path)?;
+            file.write_all(bytes)
+                .map_err(|e| Error::Manifest(format!("failed to write {}: {e}", path.display())))?;
+            file.sync_all().ok();
+            Ok(true)
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -665,12 +856,15 @@ mod tests {
         pin_or_load(host, &key).unwrap();
 
         // `with_extension("tmp")` would map <host>.pubkey and <host>.json
-        // onto one staging path; they must not collide.
-        let name = |p: &std::path::Path| p.file_name().unwrap().to_str().unwrap().to_string();
-        let pid = std::process::id();
-        let key_tmp = format!("{}.{pid}.tmp", name(&dirs::pinned_key_path(host)));
-        let meta_tmp = format!("{}.{pid}.tmp", name(&dirs::trust_meta_path(host)));
-        assert_ne!(key_tmp, meta_tmp);
+        // onto one staging path; they must not collide, and two writes of
+        // one file must not share a staging name either.
+        let a = stage(&dirs::pinned_key_path(host), b"a").unwrap();
+        let b = stage(&dirs::trust_meta_path(host), b"b").unwrap();
+        let c = stage(&dirs::trust_meta_path(host), b"c").unwrap();
+        assert!(a != b && b != c && a != c, "{a:?} {b:?} {c:?}");
+        for tmp in [a, b, c] {
+            fs::remove_file(tmp).unwrap();
+        }
 
         // And nothing is left behind after a successful write.
         let leftovers: Vec<_> = fs::read_dir(dirs::trust_dir())
@@ -706,7 +900,12 @@ mod tests {
         let successor = make_key();
         pin_or_load(host, &key).unwrap();
 
-        // The exact shape a 0.3.x launcher wrote for a live overlap window.
+        // The exact shape a 0.3.x launcher wrote for a LIVE overlap window,
+        // inside that launcher's own bounds: accepted a day ago (its window
+        // closed 90 days after acceptance) and ending in 30 days (it refused
+        // deadlines more than 90 days out). 0.3.x would accept `successor`
+        // from this file.
+        let now = now_unix();
         let legacy = serde_json::json!({
             "fingerprint": fingerprint(&key),
             "first_seen": "2026-01-01T00:00:00Z",
@@ -714,8 +913,8 @@ mod tests {
             "rotation": {
                 "next_fingerprint": fingerprint(&successor),
                 "next_public_key": BASE64.encode(successor.as_bytes()),
-                "not_after": "2999-01-01T00:00:00Z",
-                "accepted_at": "2026-01-01T00:00:00Z",
+                "not_after": format_unix_iso8601(now + 30 * 86_400),
+                "accepted_at": format_unix_iso8601(now - 86_400),
                 "attested_by": BASE64.encode(key.as_bytes()),
                 "notice_shown": true
             }
@@ -728,5 +927,106 @@ mod tests {
         let err = pin_or_load(host, &successor).unwrap_err();
         assert!(matches!(err, Error::TrustViolation { .. }));
         assert_eq!(load_pinned(host).unwrap().unwrap().key, key);
+    }
+
+    /// Codex B1: a TOFU reader checks "no pin", stalls, and a confirmed
+    /// rotation pins the advisory key in that window. The stalled first-use
+    /// write must not replace the confirmed pin; it is a mismatch.
+    #[test]
+    fn a_stalled_first_use_cannot_overwrite_a_confirmed_rotation() {
+        let _home = temp_home();
+        let host = "test.example";
+        let confirmed = make_key();
+        let unconfirmed = make_key();
+
+        let err = pin_or_load_with(host, &unconfirmed, || {
+            assert!(load_pinned(host).unwrap().is_none());
+            rotate_confirmed(host, &confirmed, &fingerprint(&confirmed)).unwrap();
+        })
+        .unwrap_err();
+
+        assert!(matches!(err, Error::TrustViolation { .. }), "{err:?}");
+        let pinned = load_pinned(host).unwrap().unwrap();
+        assert_eq!(pinned.key, confirmed);
+        assert_eq!(pinned.metadata.fingerprint, fingerprint(&confirmed));
+    }
+
+    /// The same window, when the other writer pinned the same key: fine.
+    #[test]
+    fn a_first_use_that_lost_the_race_to_the_same_key_succeeds() {
+        let _home = temp_home();
+        let host = "test.example";
+        let key = make_key();
+        let pinned = pin_or_load_with(host, &key, || {
+            create_pin_if_absent(host, &key, None).unwrap();
+        })
+        .unwrap();
+        assert_eq!(pinned.key, key);
+    }
+
+    /// A rotation swaps only the pin it read. Another rotation that lands
+    /// between its read and its swap wins; this one refuses and writes
+    /// nothing.
+    #[test]
+    fn rotation_is_a_compare_and_swap_against_the_pin_it_read() {
+        let _home = temp_home();
+        let host = "test.example";
+        let original = make_key();
+        pin_or_load(host, &original).unwrap();
+        let first = make_key();
+        let second = make_key();
+
+        let err = rotate_confirmed_with(host, &second, &fingerprint(&second), || {
+            rotate_confirmed(host, &first, &fingerprint(&first)).unwrap();
+        })
+        .unwrap_err();
+
+        assert!(matches!(err, Error::TrustRotate(_)), "{err:?}");
+        assert!(err.to_string().contains("changed while rotating"), "{err}");
+        assert_eq!(load_pinned(host).unwrap().unwrap().key, first);
+        // The lock was released: a fresh attempt goes through.
+        rotate_confirmed(host, &second, &fingerprint(&second)).unwrap();
+        assert_eq!(load_pinned(host).unwrap().unwrap().key, second);
+    }
+
+    /// A rotation that read "no pin" does not replace a first-use pin that
+    /// appeared before its swap.
+    #[test]
+    fn rotation_from_no_pin_does_not_replace_a_pin_that_appeared() {
+        let _home = temp_home();
+        let host = "test.example";
+        let confirmed = make_key();
+        let tofu = make_key();
+        let err = rotate_confirmed_with(host, &confirmed, &fingerprint(&confirmed), || {
+            pin_or_load(host, &tofu).unwrap();
+        })
+        .unwrap_err();
+        assert!(matches!(err, Error::TrustRotate(_)), "{err:?}");
+        assert_eq!(load_pinned(host).unwrap().unwrap().key, tofu);
+    }
+
+    /// A held rotation lock refuses a second rotation, which then names it.
+    #[test]
+    fn a_held_rotation_lock_is_refused_and_named() {
+        let _home = temp_home();
+        let host = "test.example";
+        let original = make_key();
+        pin_or_load(host, &original).unwrap();
+        let _held = RotationLock::acquire(host).unwrap();
+        let new_key = make_key();
+        let err = rotate_confirmed(host, &new_key, &fingerprint(&new_key)).unwrap_err();
+        assert!(err.to_string().contains(".lock"), "{err}");
+        assert_eq!(load_pinned(host).unwrap().unwrap().key, original);
+    }
+
+    #[test]
+    fn create_new_atomic_never_replaces_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pin");
+        assert!(create_new_atomic(&path, b"first").unwrap());
+        assert!(!create_new_atomic(&path, b"second").unwrap());
+        assert_eq!(fs::read(&path).unwrap(), b"first");
+        let leftovers = fs::read_dir(dir.path()).unwrap().count();
+        assert_eq!(leftovers, 1, "staging files left behind");
     }
 }
