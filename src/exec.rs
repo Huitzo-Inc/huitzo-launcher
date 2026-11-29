@@ -120,9 +120,10 @@ fn exec_unix(venv_python: &Path, args: &[String]) -> Result<(), Error> {
         );
     }
 
-    nix::unistd::execvp(&python, &argv).map_err(|e| Error::Exec(format!("execvp failed: {e}")))?;
-
-    unreachable!()
+    // `execvp` returns `Result<Infallible, Errno>`: it only ever returns on failure.
+    match nix::unistd::execvp(&python, &argv) {
+        Err(e) => Err(Error::Exec(format!("execvp failed: {e}"))),
+    }
 }
 
 #[cfg(windows)]

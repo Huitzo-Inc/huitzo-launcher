@@ -160,7 +160,22 @@ pub enum Error {
     Exec(String),
     /// Deployment-root key fingerprint mismatch on TOFU verification.
     /// Critical security event; refuse to continue.
-    TrustViolation { stored: String, advertised: String },
+    ///
+    /// Carries no fingerprint of the served key on purpose: the screen a user
+    /// meets first in an attack must not show a value `--fingerprint` would
+    /// accept (huitzo#2369).
+    TrustViolation { host: String, stored: String },
+    /// `--launcher-trust-rotate` without `--fingerprint <value>`. Nothing the
+    /// deployment serves can authenticate a new key, so the rotation is
+    /// refused before any network call (huitzo#2369).
+    FingerprintRequired,
+    /// The `--fingerprint` the user gave does not name the key the deployment
+    /// serves. The pin is unchanged. Deliberately carries no fingerprint, so
+    /// the refusal never shows a value the user could copy back in.
+    FingerprintMismatch { host: String },
+    /// `--launcher-trust-rotate` could not run: no deployment to rotate, or a
+    /// deployment URL it refuses to trust a key over.
+    TrustRotate(String),
     /// Bundle integrity / signature verification failed.
     BundleVerify { reason: String },
     /// User declined the informed-consent prompt before a third-party
@@ -438,15 +453,36 @@ impl fmt::Display for Error {
                  Update manually: https://github.com/Huitzo-Inc/huitzo-launcher/releases"
             ),
             Error::Exec(detail) => write!(f, "Failed to exec into Python CLI: {detail}"),
-            Error::TrustViolation { stored, advertised } => write!(
+            Error::TrustViolation { host, stored } => write!(
                 f,
-                "Deployment trust mismatch\n\
-                 \x20 Stored fingerprint:    {stored}\n\
-                 \x20 Advertised fingerprint: {advertised}\n\n\
-                 This is a CRITICAL security event. Refusing to install bundle.\n\
-                 If you trust this rotation, run:\n\
-                 \x20 huitzo --launcher-trust-rotate"
+                "Deployment trust mismatch for {host}\n\
+                 \x20 Pinned fingerprint: {stored}\n\n\
+                 {host} now serves a different key, which you have not confirmed. Refusing to continue.\n\n\
+                 If the deployment announced a key rotation:\n\
+                 \x20 1. Update the launcher first, if an update is offered:\n\
+                 \x20      huitzo --launcher-update\n\
+                 \x20 2. Confirm the new key with the fingerprint from the deployment's advisory\n\
+                 \x20    email or status page (never from this screen or a link the deployment serves):\n\
+                 \x20      huitzo --launcher-trust-rotate --fingerprint <value from the advisory email/status page>\n\
+                 \x20    or\n\
+                 \x20      huitzo ext trust-rotate --fingerprint <value from the advisory email/status page>\n\n\
+                 If no rotation was announced, do not rotate: contact the deployment admin."
             ),
+            Error::FingerprintRequired => write!(
+                f,
+                "--launcher-trust-rotate needs the new key's fingerprint:\n\
+                 \x20 huitzo --launcher-trust-rotate --fingerprint <value from the advisory email/status page>\n\n\
+                 Take it only from the deployment's advisory email or status page. The pin is unchanged."
+            ),
+            Error::FingerprintMismatch { host } => write!(
+                f,
+                "The fingerprint you gave does not match the key {host} serves. The pin is unchanged.\n\n\
+                 Do not rotate: check the value against the advisory email and status page,\n\
+                 and contact the deployment admin if they agree with what you typed."
+            ),
+            Error::TrustRotate(detail) => {
+                write!(f, "Cannot rotate the deployment trust key: {detail}")
+            }
             Error::BundleVerify { reason } => write!(
                 f,
                 "Bundle verification failed: {reason}\n\n\
@@ -581,6 +617,11 @@ pub fn exit_code(err: &Error) -> i32 {
         Error::Exec(_) => 126,              // Command found but not executable
         Error::TrustViolation { .. } => 77, // EX_NOPERM
         Error::BundleVerify { .. } => 77,   // EX_NOPERM
+        // A refused rotation is the same class of event as the mismatch it
+        // was meant to resolve: the pin did not move.
+        Error::FingerprintMismatch { .. } => 77, // EX_NOPERM
+        Error::FingerprintRequired => 64,        // EX_USAGE
+        Error::TrustRotate(_) => 78,             // EX_CONFIG
         // Deliberate user decline — distinct from install/network failures
         // (69) so scripts can branch on "user declined" vs "install broke".
         Error::ConsentDeclined => 70, // EX_SOFTWARE-adjacent slot, reserved here for user-decline
@@ -719,5 +760,47 @@ mod tests {
     fn subprocess_output_is_indented_and_empty_output_is_labelled() {
         assert_eq!(indent("a\nb\n"), "    a\n    b");
         assert_eq!(indent("   \n"), "    (no output)");
+    }
+
+    /// huitzo#2369: the mismatch names the fingerprint-checked paths, tells
+    /// the user to update the launcher first, and shows no link at all (a
+    /// served `trust_advisory_url` would be the attacker's).
+    #[test]
+    fn trust_violation_names_the_checked_rotation_and_no_link() {
+        let msg = Error::TrustViolation {
+            host: "huitzo.ai".to_string(),
+            stored: "SHA256:aaaaaaa:bbbbbbb:ccccccc:ddddddd:eeee".to_string(),
+        }
+        .to_string();
+        assert!(
+            msg.contains("huitzo --launcher-trust-rotate --fingerprint <value from the advisory email/status page>"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("huitzo ext trust-rotate --fingerprint"),
+            "{msg}"
+        );
+        assert!(msg.contains("huitzo --launcher-update"), "{msg}");
+        let update = msg.find("--launcher-update").unwrap();
+        let rotate = msg.find("--launcher-trust-rotate").unwrap();
+        assert!(update < rotate, "update must come first:\n{msg}");
+        assert!(!msg.contains("http"), "the mismatch shows a link:\n{msg}");
+        // Never the bare, unchecked flag.
+        for line in msg.lines() {
+            if line.contains("--launcher-trust-rotate") {
+                assert!(line.contains("--fingerprint"), "unchecked: {line}");
+            }
+        }
+    }
+
+    #[test]
+    fn refused_rotations_do_not_exit_zero() {
+        assert_eq!(exit_code(&Error::FingerprintRequired), 64);
+        assert_eq!(
+            exit_code(&Error::FingerprintMismatch {
+                host: "h".to_string()
+            }),
+            77
+        );
     }
 }

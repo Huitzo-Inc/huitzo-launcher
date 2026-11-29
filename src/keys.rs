@@ -9,139 +9,54 @@
 //! containing `{fingerprint, first_seen, issuer}`.
 //!
 //! On subsequent fetches the stored key is loaded and compared against the
-//! advertised key. A mismatch is a `TrustViolation` — the launcher refuses
-//! to install the bundle unless the operator explicitly re-pins with
-//! `huitzo --launcher-trust-rotate`.
+//! advertised key. A mismatch is a `TrustViolation`: the launcher refuses
+//! to install the bundle and stops.
 //!
-//! ## Routine overlap-window rotation (#26)
+//! ## The pin moves only on the user's confirmation (huitzo#2369)
 //!
-//! A deployment that rotates its root key out of band would otherwise hard-
-//! fail every developer with a `TrustViolation` until each of them ran
-//! `--launcher-trust-rotate` by hand. To make routine rotation quiet, the
-//! capability document may advertise the key it is rotating *to*, together
-//! with an attestation produced by the key the launcher has **already
-//! pinned**. During the resulting overlap window both keys are accepted.
+//! Nothing a deployment serves can move the pin. In particular the launcher
+//! accepts no "old key -> new key" statement signed with the pinned key: the
+//! case that needs a rotation is the one where the pinned key's private half
+//! is presumed stolen, and its holder can sign such a statement for a key of
+//! their own. (Launchers up to 0.3.x honoured an overlap-window offer of
+//! exactly that shape, `next_public_key` / `next_key_not_after` /
+//! `next_key_attestation`, and promoted the offered key on its first use.
+//! That intake is gone: the fields are ignored, and a `rotation` record an
+//! older launcher left in the sidecar is dropped on the next write.)
 //!
-//! ### Wire contract
+//! The one way to replace a pin is [`rotate_confirmed`], reached through
+//! `huitzo --launcher-trust-rotate --fingerprint <value>`. The fingerprint
+//! comes from the deployment's advisory, which reaches the user outside the
+//! deployment (email, status page), and must name the key the deployment
+//! serves. That out-of-band value is the only thing that authenticates the
+//! new key. Accepted spellings are the CLI's (`huitzo ext trust-rotate`):
+//! see [`fingerprint_matches`].
 //!
-//! Three optional fields on the capability document, supplied together or
-//! not at all (see `capabilities::CapabilityDoc`):
+//! ## Concurrency
 //!
-//! | Field | Type | Meaning |
-//! |---|---|---|
-//! | `next_public_key` | base64 of raw 32-byte Ed25519 public key | the key being rotated to |
-//! | `next_key_not_after` | `YYYY-MM-DDTHH:MM:SSZ` | end of the overlap window, UTC, no offsets or fractional seconds |
-//! | `next_key_attestation` | base64 of raw 64-byte Ed25519 signature | signature by the **current** root key over the canonical rotation message |
+//! Several launcher processes may resolve trust for one host at once. Two
+//! rules keep an unconfirmed key from ever replacing a pin:
 //!
-//! The launcher records which key attested a live overlap and re-checks it
-//! on every load, so an attestation is only ever honoured under the key
-//! that produced it.
+//! * **First use never overwrites.** A TOFU pin is created link-if-absent:
+//!   the key is staged under a private name and hard-linked into place,
+//!   which fails if any pin already exists. A process that lost the race
+//!   reloads the pin and compares: the same key is fine, a different one is
+//!   a `TrustViolation`. So a TOFU writer that checked "no pin" and then
+//!   stalled cannot clobber a pin a confirmed rotation wrote meanwhile.
+//! * **Rotation is a compare-and-swap.** [`rotate_confirmed`] remembers the
+//!   pin it read, then takes the host's trust lock (an OS lock on
+//!   `<host>.lock`, see [`RotationLock`]), re-reads the pin, and replaces it
+//!   only if it is still that pin. Otherwise it refuses and asks for the command again.
+//!   Under the lock the only other writer is a first-use TOFU, which cannot
+//!   replace an existing pin and writes its sidecar under the same lock,
+//!   only while the pin is still its key.
 //!
-//! These fields are deliberately *not* covered by `doc_signature`; the
-//! attestation is their integrity protection. Stripping them degrades to
-//! today's behaviour (fail closed at cutover), and substituting them fails
-//! the attestation check.
-//!
-//! ### Canonical rotation message
-//!
-//! Unlike `capabilities::canonical_signed_message`, which concatenates raw
-//! UTF-8 field bytes with no separators, the rotation message is **framed
-//! and domain-separated**:
-//!
-//! ```text
-//! "huitzo-key-rotation:v1" LF
-//! <canonical host>         LF
-//! <current_public_key b64> LF
-//! <next_public_key b64>    LF
-//! <next_key_not_after>     LF
-//! ```
-//!
-//! The unframed style is safe for the capability document only because its
-//! trailing fields happen to be constrained; it is *not* safe here. One of
-//! the fields (the host) is variable-length and adjacent to another, so a
-//! separator-free concatenation would let two different (host, key) pairs
-//! produce identical signed bytes. Framing removes the ambiguity, and the
-//! framing is injective because every component is rejected if it is empty
-//! or contains `LF`/`CR`. The `huitzo-key-rotation:v1` prefix domain-
-//! separates the attestation from `doc_signature`, so neither signature can
-//! ever be reinterpreted as the other.
-//!
-//! Both base64 values are re-encoded by the launcher from the decoded raw
-//! 32 bytes using the standard alphabet with padding, so non-canonical
-//! base64 on the wire cannot change the signed bytes. The host is the
-//! canonical host computed by `canonical_host` from the locally configured
-//! deployment URL — never a value taken from the document — which binds the
-//! attestation to exactly the trust file it mutates. A deployment served
-//! under several hostnames must emit one attestation per canonical host.
-//!
-//! ### Rules
-//!
-//! * **Never on first use.** A TOFU first contact pins `public_key` only.
-//!   There is nothing to attest against, so any advertised overlap is
-//!   ignored.
-//! * **Bounded.** `next_key_not_after` must be in the future and no more
-//!   than `MAX_OVERLAP_SECS` (90 days) away, or the offer is ignored.
-//! * **Next key must differ.** A `next_public_key` byte-identical to the
-//!   currently pinned key is refused — there is nothing to rotate to, and
-//!   accepting it would record a vacuous window.
-//! * **No chaining.** While an overlap to key B is active, an offer naming
-//!   a different key C is ignored; re-advertising B may only move the
-//!   deadline.
-//! * **Prune on use.** The first document that verifies under the next key
-//!   promotes it to the pinned key and drops the old one.
-//! * **Prune on expiry.** If the deadline passes without the next key ever
-//!   being used, the overlap is discarded and trust reverts to the single
-//!   pinned key. A later cutover then produces the ordinary
-//!   `TrustViolation` and requires `--launcher-trust-rotate`. The window
-//!   also closes on anything that makes its bounds unreadable or
-//!   untrustworthy: an unparseable deadline or acceptance time, a clock
-//!   below the sanity floor, a clock that has regressed behind the
-//!   acceptance, or an acceptance older than `MAX_OVERLAP_SECS`. Closing
-//!   early costs one `--launcher-trust-rotate`; closing late would mean an
-//!   indefinitely widened accepted set.
-//!
-//! ### On-disk shape
-//!
-//! `<host>.pubkey` keeps its meaning exactly: the raw 32 bytes of the
-//! single currently-pinned key, and it remains the authority on what is
-//! pinned. The overlap lives in an optional `rotation` object inside the
-//! `<host>.json` sidecar, so a single-key trust file written by an older
-//! launcher deserializes and behaves unchanged.
-//!
-//! Trust files are read, decided on, and written without an inter-process
-//! lock, so two launcher invocations racing on one host — or one
-//! invocation killed between the two writes of a promotion — can leave the
-//! sidecar describing a state the pubkey file has already moved past. Each
-//! file is written atomically under its own staging name, so a race can
-//! only lose a whole write, never interleave one. `load_pinned` then
-//! reconciles the two in favour of the pubkey file: the fingerprint is
-//! recomputed from it, and a `rotation` record is discarded outright if it
-//! names the key that is already pinned or was attested by anything other
-//! than the key that is pinned now. A lost update therefore cannot widen
-//! the accepted set, reinstate a retired key, or repeat the one-time
-//! notice — the next run simply re-derives the correct state.
-//! `dirs::capability_lock_path` is reserved for tightening this further if
-//! it ever matters. A process killed mid-write may also leave a
-//! `<file>.<pid>.tmp` staging file behind; nothing ever reads those, so
-//! they are inert clutter.
-//!
-//! ### What this does *not* defend against
-//!
-//! If the deployment's current root **private** key is compromised, this
-//! feature buys the attacker nothing new *at that moment*: they could
-//! already sign an arbitrary capability document and have any bundle
-//! installed and executed. Being able to also mint a rotation attestation
-//! is a second route to an outcome they already had. The attestation
-//! defends against everyone who does *not* hold that private key — which
-//! is the entire MITM / hostile-endpoint class.
-//!
-//! It does extend such a compromise along the *time* axis. An attacker who
-//! uses the stolen key to complete a cutover to a key of their own leaves
-//! that key pinned on every machine that saw the cutover, and it outlives
-//! revocation of the stolen key: the operator's own recovery rotation
-//! would have to be attested by whatever is pinned there, which is now the
-//! attacker's key. Recovery from a root-key compromise is therefore
-//! `--launcher-trust-rotate` on every affected machine, not a rotation.
+//! Every file is written whole under its own staging name, so a race can
+//! only lose a whole write, never interleave one. `load_pinned` treats the
+//! pubkey file as the authority and recomputes the sidecar's fingerprint
+//! from it. A process killed mid-write may leave a `<file>.<pid>.<n>.tmp`
+//! staging file behind; nothing ever reads those. It never leaves a held
+//! lock behind: the OS releases the lock when the process ends.
 
 use std::fs;
 use std::io::Write;
@@ -149,82 +64,25 @@ use std::path::Path;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use ed25519_dalek::{Signature, VerifyingKey};
+use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::dirs;
 use crate::errors::Error;
 
-/// Domain-separation prefix for the rotation attestation. Bumping this
-/// invalidates every previously minted attestation, by design. The literal
-/// is reproduced in the module doc for backend implementers.
-const ROTATION_CONTEXT: &str = "huitzo-key-rotation:v1";
-
-/// Hard upper bound on an overlap window. An unbounded two-key state is a
-/// permanently widened attack surface, so a deployment cannot advertise a
-/// deadline further out than this no matter what it signs.
-const MAX_OVERLAP_SECS: u64 = 90 * 86_400;
-
-/// Unix seconds for 2025-01-01T00:00:00Z. A clock reading earlier than this
-/// predates every release of the launcher, so it is a broken clock rather
-/// than a real instant — and a broken clock must not be able to keep a
-/// two-key window open.
-const CLOCK_SANITY_FLOOR: u64 = 1_735_689_600;
-
-/// An in-flight overlap-window rotation, persisted in the trust sidecar.
-///
-/// Absent (`None`) on every single-key trust file, including every file
-/// written by a launcher that predates #26.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct RotationState {
-    /// Human-facing fingerprint of the next key, for operator messaging.
-    pub next_fingerprint: String,
-    /// Base64 (standard alphabet, padded) of the next key's raw 32 bytes.
-    pub next_public_key: String,
-    /// ISO-8601 UTC `YYYY-MM-DDTHH:MM:SSZ` end of the overlap window.
-    pub not_after: String,
-    /// When this launcher accepted the offer.
-    pub accepted_at: String,
-    /// Base64 of the key that attested this rotation — the key that was
-    /// pinned at acceptance time. Re-checked against the pinned key on
-    /// every load, so a record whose attester has since been superseded is
-    /// discarded rather than honoured.
-    #[serde(default)]
-    pub attested_by: String,
-    /// Whether the one-time operator notice has already been printed.
-    #[serde(default)]
-    pub notice_shown: bool,
-}
-
 /// Sidecar metadata persisted alongside the pinned raw-pubkey file.
+///
+/// Unknown fields are ignored on read, so a sidecar the CLI annotated (or an
+/// older launcher's `rotation` record) still loads; the launcher writes only
+/// these three.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct TrustMetadata {
-    /// `SHA256:` + colon-grouped hex fingerprint, matching the RFC UX.
+    /// Display fingerprint of the pinned key (see [`fingerprint`]).
     pub fingerprint: String,
     /// ISO-8601 UTC timestamp of first-seen.
     pub first_seen: String,
     /// Deployment / issuer host as advertised in the capability response.
     pub issuer: String,
-    /// In-flight overlap-window rotation, if any. Defaulted so single-key
-    /// sidecars written before #26 keep deserializing untouched.
-    #[serde(default)]
-    pub rotation: Option<RotationState>,
-}
-
-/// A rotation offer decoded from a capability document.
-///
-/// Construction only decodes; nothing here has been trusted yet. The
-/// attestation is checked against the already-pinned key in
-/// [`apply_rotation`].
-#[derive(Debug, Clone)]
-pub struct RotationOffer {
-    /// The key the deployment intends to rotate to.
-    pub next_key: VerifyingKey,
-    /// Verbatim `next_key_not_after` from the document.
-    pub not_after: String,
-    /// `next_key_attestation`, decoded.
-    pub attestation: Signature,
 }
 
 /// A pinned key + its metadata, ready for verification.
@@ -234,11 +92,16 @@ pub struct PinnedKey {
     pub host: String,
     pub key: VerifyingKey,
     pub metadata: TrustMetadata,
-    /// True when this resolution created the pin — TOFU first contact, or
-    /// an operator-forced `--launcher-trust-rotate`. A rotation offer is
-    /// ignored in that state: there was no prior key to attest against, so
-    /// an advertised overlap carries no evidence at all.
-    pub first_use: bool,
+}
+
+/// What a confirmed rotation did to the pin.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RotateOutcome {
+    /// The pin already held the confirmed key; nothing was written.
+    AlreadyPinned,
+    /// The pin now holds the confirmed key. `previous` is the display
+    /// fingerprint of the key it replaced, or `None` when there was no pin.
+    Rotated { previous: Option<String> },
 }
 
 /// Decode a base64-encoded Ed25519 public key (32 bytes) into a `VerifyingKey`.
@@ -258,22 +121,46 @@ pub fn decode_pubkey(b64: &str) -> Result<VerifyingKey, Error> {
     })
 }
 
+/// Lower-case hex SHA-256 of the key's raw 32 bytes.
+fn key_sha256_hex(key: &VerifyingKey) -> String {
+    crate::bundle::sha256_hex(key.as_bytes())
+}
+
 /// Compute the human-facing fingerprint for a public key.
 ///
-/// Format: `SHA256:` followed by the SHA-256 of the raw 32 bytes, rendered
-/// as five colon-separated 4-hex-digit groups (truncated to 16 bytes / 32
-/// hex chars). Matches the security RFC UX.
+/// `SHA256:` followed by the first 32 hex characters of the SHA-256 of the
+/// raw 32 bytes, split into groups of 7 (the last group holds 4): the same
+/// display form the CLI prints (`huitzo_cli.signing.fingerprint`), so the
+/// two never show one key two ways.
 pub fn fingerprint(key: &VerifyingKey) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(key.as_bytes());
-    let digest = hasher.finalize();
-    let hex: String = digest.iter().take(16).map(|b| format!("{b:02x}")).collect();
-    // Group as 4-char chunks separated by ':' for readability.
-    let groups: Vec<String> = (0..hex.len())
-        .step_by(4)
-        .map(|i| hex[i..(i + 4).min(hex.len())].to_string())
+    let hex = key_sha256_hex(key);
+    let short = &hex[..32];
+    let groups: Vec<&str> = (0..short.len())
+        .step_by(7)
+        .map(|i| &short[i..(i + 7).min(short.len())])
         .collect();
     format!("SHA256:{}", groups.join(":"))
+}
+
+/// Every accepted spelling of `key`'s fingerprint, lower case.
+///
+/// The display form ([`fingerprint`]) and the full SHA-256 of the raw key,
+/// bare or `sha256:`-prefixed: the set `huitzo ext trust-rotate` accepts
+/// (`huitzo_cli.signing.key_fingerprints`).
+pub fn key_fingerprints(key: &VerifyingKey) -> [String; 3] {
+    let full = key_sha256_hex(key);
+    [
+        fingerprint(key).to_ascii_lowercase(),
+        format!("sha256:{full}"),
+        full,
+    ]
+}
+
+/// Whether `expected` names `key` in any accepted spelling, ignoring case and
+/// surrounding whitespace. An empty value never matches.
+pub fn fingerprint_matches(key: &VerifyingKey, expected: &str) -> bool {
+    let value = expected.trim().to_ascii_lowercase();
+    !value.is_empty() && key_fingerprints(key).contains(&value)
 }
 
 /// Load the pinned key for `host`, if any.
@@ -322,86 +209,76 @@ pub fn load_pinned(host: &str) -> Result<Option<PinnedKey>, Error> {
             ))
         })?
     } else {
-        // Metadata sidecar was deleted; reconstruct what we can from the
-        // key. Any overlap state is lost with it — fail closed, the
-        // deployment will re-advertise the offer on the next fetch.
+        // Metadata sidecar was deleted; reconstruct what we can from the key.
         TrustMetadata {
             fingerprint: fingerprint(&key),
             first_seen: now_iso8601(),
             issuer: host.to_string(),
-            rotation: None,
         }
     };
     // The pubkey file is the authority on which key is pinned; the sidecar
-    // only annotates it. If the two ever disagree — a sidecar hand-edited,
-    // or a write interrupted between the two files — the operator-facing
+    // only annotates it. If the two ever disagree (a sidecar hand-edited, or
+    // a write interrupted between the two files) the operator-facing
     // fingerprint must still describe the key that will actually be used.
     metadata.fingerprint = fingerprint(&key);
-    normalize_rotation(&mut metadata, &key);
 
     Ok(Some(PinnedKey {
         host: host.to_string(),
         key,
         metadata,
-        first_use: false,
     }))
 }
 
-/// Pin `key` for `host`, writing the raw pubkey + metadata sidecar atomically.
+/// Create `host`'s pin for `key` only if no pin exists (link-if-absent).
 ///
-/// Existing trust files for the host are overwritten. The caller is
-/// responsible for deciding whether the overwrite is legitimate (first-use
-/// TOFU, or operator-confirmed rotation via `--launcher-trust-rotate`).
-pub fn pin(host: &str, key: &VerifyingKey) -> Result<PinnedKey, Error> {
-    write_pinned_key(host, key)?;
+/// `Ok(true)`: this call created the pin. `Ok(false)`: a pin already
+/// existed and nothing was written. Either way the caller reloads the pin
+/// and decides against what is actually there.
+///
+/// The sidecar is written under the host's rotation lock, and only while
+/// the pin still holds `key`, so a rotation that replaced the pin right
+/// after the link keeps its own sidecar. `lock_held` is set by a caller
+/// that already holds that lock ([`rotate_confirmed`]). Without the lock
+/// (another rotation is stuck) the sidecar is skipped: it only annotates
+/// the pin, and `load_pinned` reconstructs what it needs.
+fn create_pin_if_absent(
+    host: &str,
+    key: &VerifyingKey,
+    lock_held: bool,
+    after_link: impl FnOnce(),
+) -> Result<bool, Error> {
+    ensure_trust_dir()?;
+    if !create_new_atomic(&dirs::pinned_key_path(host), key.as_bytes())? {
+        return Ok(false);
+    }
+    after_link();
+    let _lock = if lock_held {
+        None
+    } else {
+        match RotationLock::acquire(host) {
+            Ok(lock) => Some(lock),
+            Err(_) => return Ok(true),
+        }
+    };
+    if load_pinned(host)?.is_some_and(|p| p.key == *key) {
+        write_pin_metadata(host, key, None)?;
+    }
+    Ok(true)
+}
 
+/// Write the sidecar describing `key` as `host`'s pin.
+fn write_pin_metadata(
+    host: &str,
+    key: &VerifyingKey,
+    first_seen: Option<String>,
+) -> Result<TrustMetadata, Error> {
     let metadata = TrustMetadata {
         fingerprint: fingerprint(key),
-        first_seen: now_iso8601(),
+        first_seen: first_seen.unwrap_or_else(now_iso8601),
         issuer: host.to_string(),
-        rotation: None,
     };
     write_metadata(host, &metadata)?;
-
-    Ok(PinnedKey {
-        host: host.to_string(),
-        key: *key,
-        metadata,
-        first_use: true,
-    })
-}
-
-/// Drop a `rotation` record that the pinned key no longer supports.
-///
-/// Two cases, both reachable from an interrupted or raced write, and both
-/// resolved in favour of the pubkey file:
-///
-/// * the record names the key that is *already* pinned — the rotation it
-///   describes has completed, so it is vacuous;
-/// * the record was attested by some other key — the deployment has moved
-///   on since, and an attestation is only ever honoured under the key that
-///   produced it.
-///
-/// Normalizing here rather than at the point of use means every reader
-/// sees the same trust state, and a stale record can never widen the
-/// accepted set even for one call.
-fn normalize_rotation(metadata: &mut TrustMetadata, key: &VerifyingKey) {
-    let pinned = encode_key(key);
-    let stale = metadata
-        .rotation
-        .as_ref()
-        .is_some_and(|r| r.next_public_key == pinned || r.attested_by != pinned);
-    if stale {
-        metadata.rotation = None;
-    }
-}
-
-/// Persist the raw 32-byte pinned key for `host`, atomically and mode-0600.
-fn write_pinned_key(host: &str, key: &VerifyingKey) -> Result<(), Error> {
-    ensure_trust_dir()?;
-    let key_path = dirs::pinned_key_path(host);
-    write_atomic(&key_path, key.as_bytes())?;
-    restrict_permissions(&key_path)
+    Ok(metadata)
 }
 
 /// Persist the trust sidecar for `host`, atomically and mode-0600.
@@ -414,6 +291,9 @@ fn write_metadata(host: &str, metadata: &TrustMetadata) -> Result<(), Error> {
     restrict_permissions(&meta_path)
 }
 
+/// Create the trust directory if needed. On unix it is kept at 0700: it
+/// holds the pins and the trust lock, which no other user should be able to
+/// open (a readable lock file is one another user could hold).
 fn ensure_trust_dir() -> Result<(), Error> {
     let trust_dir = dirs::trust_dir();
     fs::create_dir_all(&trust_dir).map_err(|e| {
@@ -421,367 +301,260 @@ fn ensure_trust_dir() -> Result<(), Error> {
             "failed to create trust dir {}: {e}",
             trust_dir.display()
         ))
-    })
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&trust_dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
+            Error::Manifest(format!("failed to chmod {}: {e}", trust_dir.display()))
+        })?;
+    }
+    Ok(())
 }
 
-/// Phase 1 of trust resolution: choose the key a capability document is
-/// allowed to be verified under.
+/// Choose the key a capability document is allowed to be verified under.
 ///
-/// * No key stored for `host` → TOFU first-use pin of `advertised`. A
-///   rotation offer on first contact has nothing to attest against and is
-///   ignored (see [`apply_rotation`], which is a no-op in this state).
+/// * No key stored for `host` → TOFU first-use pin of `advertised`.
 /// * `advertised` equals the pinned key → return it.
-/// * `advertised` equals the attested next key of an unexpired overlap →
-///   return that, so the document is verified under the key the deployment
-///   says signed it. Only keys already recorded in the trust file are ever
-///   eligible; nothing from the document itself is trusted here.
-/// * Otherwise → `TrustViolation`, unless `force_rotate` (the operator
-///   explicitly opted in via `--launcher-trust-rotate`).
+/// * Otherwise → `TrustViolation`. Nothing here, and nothing in the
+///   document, can move an existing pin; see [`rotate_confirmed`].
+pub fn pin_or_load(host: &str, advertised: &VerifyingKey) -> Result<PinnedKey, Error> {
+    pin_or_load_with(host, advertised, || {}, || {})
+}
+
+/// [`pin_or_load`], with `before_first_write` run between the "no pin yet"
+/// check and the first-use write: the window a concurrent writer can use.
+/// Tests drive it to interleave a rotation there deterministically.
 ///
-/// An overlap whose deadline has passed is discarded before the accepted
-/// set is computed, so an expired window can never admit a key. That
-/// discard is the one case where this function writes to disk before the
-/// current document has been verified — safe, because expiry is decided
-/// purely by the clock and the stored deadline, never by the document.
-pub fn pin_or_load(
+/// `after_link` runs between this process creating the pin and writing its
+/// sidecar, the window in which a rotation can replace the new pin.
+fn pin_or_load_with(
     host: &str,
     advertised: &VerifyingKey,
-    force_rotate: bool,
+    before_first_write: impl FnOnce(),
+    after_link: impl FnOnce(),
 ) -> Result<PinnedKey, Error> {
-    let Some(mut existing) = load_pinned(host)? else {
-        eprintln!("Pinning new signing key for {host}");
-        let pinned = pin(host, advertised)?;
-        eprintln!("  fingerprint: {}", pinned.metadata.fingerprint);
-        return Ok(pinned);
-    };
-
-    // Expire a stale overlap before anything can be selected from it.
-    if let Some(rotation) = &existing.metadata.rotation
-        && overlap_expired(rotation)
-    {
-        eprintln!(
-            "Signing-key rotation window for {host} closed at {} without the new key being used.",
-            rotation.not_after
-        );
-        eprintln!(
-            "  Continuing to trust {} only.",
-            existing.metadata.fingerprint
-        );
-        existing.metadata.rotation = None;
-        // Advisory, exactly like offer intake: the window is closed in
-        // memory either way, and failing to record that must not sink an
-        // otherwise-serviceable capability refresh.
-        if let Err(e) = write_metadata(host, &existing.metadata) {
-            eprintln!("Warning: could not record the closed rotation window for {host}: {e}");
+    let existing = match load_pinned(host)? {
+        Some(existing) => existing,
+        None => {
+            before_first_write();
+            let created = create_pin_if_absent(host, advertised, false, after_link)?;
+            // Won or lost, decide against the pin that is actually there: a
+            // rotation may have replaced the one this process just created.
+            let now = load_pinned(host)?.ok_or_else(|| {
+                Error::Manifest(format!("the pin for {host} disappeared while pinning"))
+            })?;
+            if created && now.key == *advertised {
+                eprintln!("Pinning new signing key for {host}");
+                eprintln!("  fingerprint: {}", now.metadata.fingerprint);
+            }
+            now
         }
-    }
+    };
 
     if existing.key.as_bytes() == advertised.as_bytes() {
         return Ok(existing);
     }
 
-    // Overlap window: the attested next key is equally acceptable.
-    if let Some(rotation) = &existing.metadata.rotation
-        && rotation.next_public_key == encode_key(advertised)
-    {
-        return Ok(PinnedKey {
+    Err(Error::TrustViolation {
+        host: host.to_string(),
+        stored: existing.metadata.fingerprint,
+    })
+}
+
+/// Replace `host`'s pin with `advertised`, but only if `expected` (the
+/// fingerprint the user copied from the deployment's advisory) names it.
+///
+/// A missing or mismatched fingerprint is refused before anything is
+/// written. The caller is responsible for having established that the
+/// deployment holds `advertised`'s private half (a document self-signed by
+/// it, `capabilities::fetch_rotation_candidate`); the fingerprint decides
+/// whether it is the *right* key. The mismatch error does not repeat the
+/// advertised fingerprint, so a user cannot copy it from the refusal.
+pub fn rotate_confirmed(
+    host: &str,
+    advertised: &VerifyingKey,
+    expected: &str,
+) -> Result<RotateOutcome, Error> {
+    rotate_confirmed_with(host, advertised, expected, || {})
+}
+
+/// [`rotate_confirmed`], with `before_swap` run between reading the pin and
+/// the compare-and-swap that replaces it. Tests drive it to interleave a
+/// concurrent writer deterministically.
+fn rotate_confirmed_with(
+    host: &str,
+    advertised: &VerifyingKey,
+    expected: &str,
+    before_swap: impl FnOnce(),
+) -> Result<RotateOutcome, Error> {
+    if expected.trim().is_empty() {
+        return Err(Error::FingerprintRequired);
+    }
+    if !fingerprint_matches(advertised, expected) {
+        return Err(Error::FingerprintMismatch {
             host: host.to_string(),
-            key: *advertised,
-            metadata: existing.metadata,
-            first_use: false,
         });
     }
-
-    if force_rotate {
-        eprintln!("Rotating pinned signing key for {host} (--launcher-trust-rotate)");
-        eprintln!("  previous fingerprint: {}", existing.metadata.fingerprint);
-        let new_pin = pin(host, advertised)?;
-        eprintln!("  new fingerprint:      {}", new_pin.metadata.fingerprint);
-        return Ok(new_pin);
+    let existing = load_pinned(host)?;
+    if let Some(existing) = &existing
+        && existing.key.as_bytes() == advertised.as_bytes()
+    {
+        return Ok(RotateOutcome::AlreadyPinned);
     }
-
-    Err(Error::TrustViolation {
-        stored: existing.metadata.fingerprint,
-        advertised: fingerprint(advertised),
-    })
-}
-
-/// Phase 3 of trust resolution: apply rotation state transitions now that
-/// the capability document has been verified under `pinned.key`.
-///
-/// Must be called only after signature verification succeeds — a rotation
-/// offer is only ever acted on from an authenticated document.
-///
-/// Two transitions happen here:
-///
-/// 1. **Promotion / prune-on-use.** If the document verified under the
-///    attested next key, the deployment has cut over: the next key becomes
-///    the pinned key and the old one is dropped.
-/// 2. **Offer intake.** An attested `next_public_key` is recorded as an
-///    overlap window, and the operator is told once.
-///
-/// A malformed, unattested or out-of-bounds offer is a warning, not an
-/// error: ignoring it degrades to today's fail-closed behaviour.
-pub fn apply_rotation(
-    host: &str,
-    pinned: PinnedKey,
-    offer: Option<&RotationOffer>,
-    advisory_url: Option<&str>,
-) -> Result<PinnedKey, Error> {
-    let PinnedKey {
-        host: _,
-        key,
-        mut metadata,
-        first_use,
-    } = pinned;
-
-    // 1. Promotion. The document verified under the next key, which only
-    //    the holder of that key's private half could have produced.
-    let cut_over = metadata
-        .rotation
-        .as_ref()
-        .is_some_and(|r| r.next_public_key == encode_key(&key));
-    if cut_over {
-        let new_fingerprint = fingerprint(&key);
-        eprintln!("Deployment {host} has completed its signing-key rotation.");
-        eprintln!("  previously pinned: {}", metadata.fingerprint);
-        eprintln!("  now pinned:        {new_fingerprint}");
-        // first_seen describes the trust relationship with the deployment,
-        // not the key, so it survives the rotation.
-        metadata = TrustMetadata {
-            fingerprint: new_fingerprint,
-            first_seen: metadata.first_seen,
-            issuer: host.to_string(),
-            rotation: None,
-        };
-        write_pinned_key(host, &key)?;
-        write_metadata(host, &metadata)?;
-    }
-
-    // 2. Offer intake. Skipped on a fresh pin: with nothing previously on
-    //    disk, the "attestation" would only be the advertised key vouching
-    //    for itself, which is no evidence at all.
-    if let Some(offer) = offer.filter(|_| !first_use) {
-        match consider_offer(host, &key, &metadata, offer) {
-            Ok(Some(rotation)) => {
-                if !rotation.notice_shown {
-                    print_rotation_notice(host, &metadata.fingerprint, &rotation, advisory_url);
-                }
-                metadata.rotation = Some(RotationState {
-                    notice_shown: true,
-                    ..rotation
-                });
-                // Advisory: failing to record the window costs us nothing
-                // but a repeated notice next launch, so it must not sink an
-                // otherwise-verified capability refresh.
-                if let Err(e) = write_metadata(host, &metadata) {
-                    eprintln!("Warning: could not record the key rotation for {host}: {e}");
-                    metadata.rotation = None;
-                }
-            }
-            Ok(None) => {}
-            Err(reason) => {
-                eprintln!("Warning: ignoring advertised key rotation for {host}: {reason}");
-            }
-        }
-    }
-
-    Ok(PinnedKey {
-        host: host.to_string(),
-        key,
-        metadata,
-        first_use,
-    })
-}
-
-/// Decide what an advertised rotation offer should do to the trust state.
-///
-/// `Ok(None)` means "valid but nothing changes". `Err` carries an operator-
-/// facing reason the offer was refused; refusal is always safe because it
-/// leaves the launcher on today's single-key, fail-closed path.
-fn consider_offer(
-    host: &str,
-    current: &VerifyingKey,
-    metadata: &TrustMetadata,
-    offer: &RotationOffer,
-) -> Result<Option<RotationState>, String> {
-    let current_b64 = encode_key(current);
-    let next_b64 = encode_key(&offer.next_key);
-    if next_b64 == current_b64 {
-        return Err("next_public_key is identical to the current key".to_string());
-    }
-
-    // The attestation must be produced by the key we have ALREADY pinned.
-    // This is the whole security of the feature: without it, anyone able to
-    // answer the capability endpoint could re-pin the deployment at will.
-    let message = canonical_rotation_message(host, &current_b64, &next_b64, &offer.not_after)?;
-    // `verify_strict` rather than `verify`: it additionally rejects
-    // small-order / non-canonical `R`, which costs an honest signer
-    // nothing and closes the malleability question outright on the one
-    // signature that decides whether a key enters the accepted set.
-    current
-        .verify_strict(&message, &offer.attestation)
-        .map_err(|_| {
-            format!(
-                "next_key_attestation is not a valid signature by the pinned key {}",
-                metadata.fingerprint
-            )
-        })?;
-
-    // Bounded window, enforced even though the deadline is signed: a
-    // deployment must not be able to pin open a two-key state forever.
-    let not_after = parse_iso8601_utc(&offer.not_after).ok_or_else(|| {
-        format!(
-            "next_key_not_after '{}' is not YYYY-MM-DDTHH:MM:SSZ",
-            offer.not_after
-        )
-    })?;
-    let now = now_unix_checked().ok_or_else(|| {
-        "the system clock is too far in the past to bound a rotation window".to_string()
-    })?;
-    if not_after <= now {
-        return Err(format!(
-            "overlap window already closed at {}",
-            offer.not_after
-        ));
-    }
-    if not_after - now > MAX_OVERLAP_SECS {
-        return Err(format!(
-            "overlap window ends {} which is more than {} days out",
-            offer.not_after,
-            MAX_OVERLAP_SECS / 86_400
-        ));
-    }
-
-    let next_fingerprint = fingerprint(&offer.next_key);
-    match &metadata.rotation {
-        // No chaining: one rotation at a time. A second, different next key
-        // while an overlap is live would mean three acceptable keys.
-        Some(active) if active.next_public_key != next_b64 => Err(format!(
-            "a rotation to {} is already in progress until {}",
-            active.next_fingerprint, active.not_after
-        )),
-        // Same key re-advertised: only the deadline may move, and the
-        // operator has already been told.
-        Some(active) => {
-            if active.not_after == offer.not_after {
-                return Ok(None);
-            }
-            Ok(Some(RotationState {
-                next_fingerprint,
-                next_public_key: next_b64,
-                not_after: offer.not_after.clone(),
-                accepted_at: now_iso8601(),
-                attested_by: current_b64,
-                notice_shown: active.notice_shown,
-            }))
-        }
-        None => Ok(Some(RotationState {
-            next_fingerprint,
-            next_public_key: next_b64,
-            not_after: offer.not_after.clone(),
-            accepted_at: now_iso8601(),
-            attested_by: current_b64,
-            notice_shown: false,
-        })),
-    }
-}
-
-/// True when an overlap window is over.
-///
-/// Every uncertain case counts as expired — an unparseable deadline, an
-/// unparseable acceptance time, or a clock the launcher cannot trust. Fail
-/// closed: the cost of expiring early is one `--launcher-trust-rotate`, the
-/// cost of expiring late is an indefinitely widened accepted key set.
-fn overlap_expired(rotation: &RotationState) -> bool {
-    let (Some(now), Some(not_after), Some(accepted_at)) = (
-        now_unix_checked(),
-        parse_iso8601_utc(&rotation.not_after),
-        parse_iso8601_utc(&rotation.accepted_at),
-    ) else {
-        return true;
+    // first_seen describes the trust relationship with the deployment, not
+    // the key, so it survives the rotation.
+    let (read_key, previous, first_seen) = match existing {
+        Some(e) => (
+            Some(e.key),
+            Some(e.metadata.fingerprint),
+            Some(e.metadata.first_seen),
+        ),
+        None => (None, None, None),
     };
-    // A window cannot have been accepted in our own future. When it looks
-    // that way the clock has regressed — a dead RTC falling back to a BIOS
-    // date, a VM restored from an older snapshot, a stale NTP reference —
-    // and treating the elapsed time as zero would hold the window open
-    // indefinitely, which is exactly the unbounded two-key state this
-    // module refuses to have. The sanity floor does not catch this on its
-    // own: it only rejects clocks below a fixed constant, not clocks below
-    // the present.
-    if now < accepted_at {
-        return true;
-    }
-    // The deadline is the deployment's; the acceptance bound is ours, and
-    // it holds even if the clock is later rolled back behind `not_after`.
-    now >= not_after || now - accepted_at >= MAX_OVERLAP_SECS
-}
+    before_swap();
 
-/// The one-time "a rotation is in progress" notice.
-fn print_rotation_notice(
-    host: &str,
-    current_fingerprint: &str,
-    rotation: &RotationState,
-    advisory_url: Option<&str>,
-) {
-    eprintln!("{host} is rotating its deployment signing key.");
-    eprintln!("  current fingerprint: {current_fingerprint}");
-    eprintln!("  next fingerprint:    {}", rotation.next_fingerprint);
-    eprintln!("  both accepted until: {}", rotation.not_after);
-    eprintln!("  Nothing to do now. If the deployment has not switched over by then,");
-    eprintln!("  the window closes and a later switch will fail with a trust violation");
-    eprintln!("  until you confirm the new key yourself with:");
-    eprintln!("    huitzo --launcher-trust-rotate");
-    if let Some(url) = advisory_url {
-        eprintln!("  More information: {url}");
-    }
-}
-
-/// Base64 (standard alphabet, padded) of a key's raw 32 bytes.
-///
-/// Always recomputed from the decoded key rather than echoed from the
-/// wire, so non-canonical base64 cannot change the attested bytes.
-pub fn encode_key(key: &VerifyingKey) -> String {
-    BASE64.encode(key.as_bytes())
-}
-
-/// Canonical byte string a `next_key_attestation` signs over.
-///
-/// Framed, unlike `capabilities::canonical_signed_message`: see the module
-/// doc comment for why the separator-free style is unsafe for these fields.
-/// Every component must be non-empty and free of `LF`/`CR`, which makes the
-/// framing injective; violating that returns the operator-facing reason the
-/// offer is being refused.
-pub fn canonical_rotation_message(
-    host: &str,
-    current_key_b64: &str,
-    next_key_b64: &str,
-    not_after: &str,
-) -> Result<Vec<u8>, String> {
-    let fields = [
-        ("host", host),
-        ("current_public_key", current_key_b64),
-        ("next_public_key", next_key_b64),
-        ("next_key_not_after", not_after),
-    ];
-    for (label, value) in fields {
-        if value.is_empty() || value.contains('\n') || value.contains('\r') {
-            return Err(format!(
-                "rotation attestation field '{label}' is empty or contains a line break"
-            ));
+    let _lock = RotationLock::acquire(host)?;
+    let changed = || {
+        Error::TrustRotate(format!(
+            "the pinned key for {host} changed while rotating; nothing was replaced. \
+             Run the same command again."
+        ))
+    };
+    match read_key {
+        None => {
+            if !create_pin_if_absent(host, advertised, true, || {})? {
+                // A first-use pin appeared since the read. Unconfirmed or
+                // not, it is not the pin the user's confirmation was made
+                // against, so it is not replaced here.
+                return match load_pinned(host)? {
+                    Some(now) if now.key == *advertised => Ok(RotateOutcome::AlreadyPinned),
+                    _ => Err(changed()),
+                };
+            }
+        }
+        Some(read_key) => {
+            let current = load_pinned(host)?.map(|p| p.key);
+            if current != Some(read_key) {
+                return Err(changed());
+            }
+            ensure_trust_dir()?;
+            let key_path = dirs::pinned_key_path(host);
+            write_atomic(&key_path, advertised.as_bytes())?;
+            write_pin_metadata(host, advertised, first_seen)?;
         }
     }
-    // Context + its newline, then each field + its newline.
-    let mut out = String::with_capacity(
-        ROTATION_CONTEXT.len() + 1 + fields.iter().map(|(_, v)| v.len() + 1).sum::<usize>(),
-    );
-    out.push_str(ROTATION_CONTEXT);
-    out.push('\n');
-    for (_, value) in fields {
-        out.push_str(value);
-        out.push('\n');
+    Ok(RotateOutcome::Rotated { previous })
+}
+
+/// The per-host trust lock: an exclusive OS lock (`flock` / `LockFileEx`)
+/// held on an open handle to `<host>.lock` in the trust directory.
+///
+/// The file itself is never deleted, so releasing the lock is just closing
+/// the handle: no path-based check-then-delete, nothing a release can do to
+/// a lock another process holds. The OS drops the lock when the owning
+/// process ends, so a killed launcher leaves no stale lock behind.
+struct RotationLock {
+    _file: fs::File,
+}
+
+impl RotationLock {
+    /// How long to wait for another holder of the same host's lock.
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+    fn acquire(host: &str) -> Result<Self, Error> {
+        Self::acquire_with(host, |_| {})
     }
-    Ok(out.into_bytes())
+
+    /// [`Self::acquire`], with `before_first_lock` run once between opening
+    /// the lock file and the first lock attempt. Tests use it to replace the
+    /// file under the open handle.
+    fn acquire_with(host: &str, before_first_lock: impl FnOnce(&Path)) -> Result<Self, Error> {
+        ensure_trust_dir()?;
+        let path = dirs::trust_dir().join(format!("{host}.lock"));
+        let open = || {
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create(true).truncate(false);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            options
+                .open(&path)
+                .map_err(|e| Error::Manifest(format!("failed to open {}: {e}", path.display())))
+        };
+        let mut file = open()?;
+        before_first_lock(&path);
+        let deadline = std::time::Instant::now() + Self::WAIT;
+        loop {
+            match file.try_lock() {
+                // The lock is on the inode this handle opened. If the path no
+                // longer names that inode (the file was unlinked, and maybe
+                // recreated, between the open and the lock), holding it
+                // excludes nobody: drop it and retry on what the path names
+                // now, within the same deadline.
+                Ok(()) if !still_named_by(&file, &path) => file = open()?,
+                Ok(()) => return Ok(Self { _file: file }),
+                Err(fs::TryLockError::WouldBlock) => {}
+                Err(fs::TryLockError::Error(e)) => {
+                    return Err(Error::Manifest(format!(
+                        "failed to lock {}: {e}",
+                        path.display()
+                    )));
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(Error::TrustRotate(format!(
+                    "another launcher process is changing the pin for {host} \
+                     (it holds the lock on {}); run the command again once it \
+                     has finished",
+                    path.display()
+                )));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+}
+
+/// Whether `path` still names the file `file` has open (unix: same device
+/// and inode). Elsewhere this is always true: Windows keeps an open file's
+/// name reserved until its last handle closes, so the name cannot be taken
+/// by a new file while a launcher holds the lock.
+fn still_named_by(file: &fs::File, path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (file.metadata(), fs::metadata(path)) {
+            (Ok(held), Ok(named)) => held.dev() == named.dev() && held.ino() == named.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (file, path);
+        true
+    }
+}
+
+/// Record `api_url` as the base URL of the deployment whose capability
+/// document just verified under its pin (scheme, host, port and path, as
+/// configured). Written atomically; independent of the launcher manifest,
+/// which a local-CLI install never creates.
+pub fn record_deployment_url(api_url: &str) -> Result<(), Error> {
+    let path = dirs::active_deployment_url_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| Error::Manifest(format!("failed to create {}: {e}", parent.display())))?;
+    }
+    write_atomic(&path, api_url.trim().as_bytes())
+}
+
+/// The base URL [`record_deployment_url`] last recorded, if any.
+pub fn recorded_deployment_url() -> Option<String> {
+    let raw = fs::read_to_string(dirs::active_deployment_url_path()).ok()?;
+    let url = raw.trim();
+    (!url.is_empty()).then(|| url.to_string())
 }
 
 /// Extract the canonical host (`example.com` or `example.com:8443`) from a
@@ -797,47 +570,120 @@ pub fn canonical_host(api_url: &str) -> Result<String, Error> {
         (_, Some(_)) => true,
         (_, None) => false,
     };
-    if needs_port {
-        if let Some(port) = parsed.port() {
-            return Ok(format!("{host}:{port}"));
-        }
+    if needs_port && let Some(port) = parsed.port() {
+        return Ok(format!("{host}:{port}"));
     }
     Ok(host.to_string())
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), Error> {
-    // The staging name APPENDS `.<pid>.tmp` rather than replacing the
-    // extension. `with_extension("tmp")` would map both `<host>.pubkey` and
-    // `<host>.json` onto the same `<host>.tmp`, so the two writes for one
-    // host could clobber each other's staging file; the pid additionally
-    // keeps concurrent launcher processes off each other's. The error path
-    // below unlinks the staging file, but a process killed outright leaves
-    // one behind — inert, since nothing ever reads `.tmp`.
+/// Write `bytes` to a fresh, private staging file next to `path` and
+/// return its name. Mode 0600 is set before the content is written.
+///
+/// The staging name APPENDS `.<pid>.<n>.tmp` rather than replacing the
+/// extension: `with_extension("tmp")` would map both `<host>.pubkey` and
+/// `<host>.json` onto one `<host>.tmp`. The pid keeps concurrent launcher
+/// processes apart and the counter keeps writes within one process apart.
+/// On error the staging file is removed; a process killed outright leaves
+/// one behind, inert, since nothing ever reads `.tmp`.
+fn stage(path: &Path, bytes: &[u8]) -> Result<std::path::PathBuf, Error> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
     let name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
         Error::Manifest(format!("trust path {} has no file name", path.display()))
     })?;
-    let tmp = path.with_file_name(format!("{name}.{}.tmp", std::process::id()));
-
+    let tmp = path.with_file_name(format!(
+        "{name}.{}.{}.tmp",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
     let result = (|| -> Result<(), Error> {
-        let mut file = fs::File::create(&tmp)
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
             .map_err(|e| Error::Manifest(format!("failed to create {}: {e}", tmp.display())))?;
+        restrict_permissions(&tmp)?;
         file.write_all(bytes)
             .map_err(|e| Error::Manifest(format!("failed to write {}: {e}", tmp.display())))?;
         file.sync_all().ok();
-        drop(file);
-        fs::rename(&tmp, path).map_err(|e| {
-            Error::Manifest(format!(
-                "failed to rename {} → {}: {e}",
-                tmp.display(),
-                path.display()
-            ))
-        })
+        Ok(())
     })();
-    if result.is_err() {
-        // Never leave a half-written staging file behind.
+    if let Err(e) = result {
         let _ = fs::remove_file(&tmp);
+        return Err(e);
     }
-    result
+    Ok(tmp)
+}
+
+/// Replace `path` with `bytes` atomically (stage, then rename over).
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+    let tmp = stage(path, bytes)?;
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        Error::Manifest(format!(
+            "failed to rename {} → {}: {e}",
+            tmp.display(),
+            path.display()
+        ))
+    })
+}
+
+/// Create `path` holding `bytes` only if it does not exist.
+///
+/// The content is staged, then hard-linked into place: the link fails if
+/// `path` exists, so this never replaces a file, and a reader never sees a
+/// partial one. `Ok(false)` means `path` already existed.
+///
+/// Only when the filesystem refuses hard links (unsupported or not
+/// permitted, as on FAT) does it fall back to an exclusive create of `path`
+/// itself. That still never replaces a file, but a concurrent reader can
+/// briefly see it empty and fail closed as "corrupt"; a failed write removes
+/// the file again. Any other link error is returned.
+fn create_new_atomic(path: &Path, bytes: &[u8]) -> Result<bool, Error> {
+    let tmp = stage(path, bytes)?;
+    let linked = fs::hard_link(&tmp, path);
+    let _ = fs::remove_file(&tmp);
+    match linked {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            let mut file = match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+            {
+                Ok(file) => file,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+                Err(e) => {
+                    return Err(Error::Manifest(format!(
+                        "failed to create {}: {e}",
+                        path.display()
+                    )));
+                }
+            };
+            let written = restrict_permissions(path).and_then(|()| {
+                file.write_all(bytes).map_err(|e| {
+                    Error::Manifest(format!("failed to write {}: {e}", path.display()))
+                })
+            });
+            if let Err(e) = written {
+                drop(file);
+                let _ = fs::remove_file(path);
+                return Err(e);
+            }
+            file.sync_all().ok();
+            Ok(true)
+        }
+        Err(e) => Err(Error::Manifest(format!(
+            "failed to link {}: {e}",
+            path.display()
+        ))),
+    }
 }
 
 #[cfg(unix)]
@@ -865,87 +711,12 @@ fn now_unix() -> u64 {
         .unwrap_or_default()
 }
 
-/// Current time as Unix seconds, or `None` when the system clock is too far
-/// in the past to be believable (dead RTC, container with no clock source,
-/// a deliberate rollback).
-///
-/// Every rotation decision is time-bounded, so a clock the launcher cannot
-/// trust must not silently hold an overlap window open forever. Callers
-/// treat `None` as "refuse the rotation".
-fn now_unix_checked() -> Option<u64> {
-    let now = now_unix();
-    (now >= CLOCK_SANITY_FLOOR).then_some(now)
-}
-
 fn now_iso8601() -> String {
     // Avoid pulling in chrono just for one timestamp; format the Unix
     // epoch seconds into a minimal "YYYY-MM-DDTHH:MM:SSZ" string via the
     // shared seconds-to-date trick. For trust-file metadata exactness
     // matters less than monotonic ordering, so we accept ~1 s of skew.
     format_unix_iso8601(now_unix())
-}
-
-/// Parse exactly `YYYY-MM-DDTHH:MM:SSZ` into Unix seconds.
-///
-/// Deliberately strict — the inverse of [`format_unix_iso8601`] and
-/// nothing else. No offsets, no fractional seconds, no lowercase `z`, no
-/// pre-1970 dates. Anything else returns `None`, which every caller treats
-/// as "refuse the rotation".
-///
-/// The inverse holds over the four-digit-year domain, which is the only
-/// one this module can reach: the fixed 20-byte shape rejects a year of
-/// 10000 or beyond, and a deadline is capped at 90 days out anyway. That
-/// rejection is itself fail-closed.
-fn parse_iso8601_utc(s: &str) -> Option<u64> {
-    let b = s.as_bytes();
-    if b.len() != 20
-        || b[4] != b'-'
-        || b[7] != b'-'
-        || b[10] != b'T'
-        || b[13] != b':'
-        || b[16] != b':'
-        || b[19] != b'Z'
-    {
-        return None;
-    }
-    let field = |range: std::ops::Range<usize>| -> Option<i64> {
-        let part = s.get(range)?;
-        if !part.bytes().all(|c| c.is_ascii_digit()) {
-            return None;
-        }
-        part.parse::<i64>().ok()
-    };
-    let (year, month, day) = (field(0..4)?, field(5..7)?, field(8..10)?);
-    let (hour, minute, second) = (field(11..13)?, field(14..16)?, field(17..19)?);
-    if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-        || hour > 23
-        || minute > 59
-        || second > 59
-    {
-        return None;
-    }
-
-    // days_from_civil (Howard Hinnant), the inverse of the civil_from_days
-    // used by format_unix_iso8601.
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let mp = if month > 2 { month - 3 } else { month + 9 };
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    if days < 0 {
-        return None;
-    }
-    let secs = days as u64 * 86_400 + hour as u64 * 3_600 + minute as u64 * 60 + second as u64;
-
-    // The range checks above cannot reject a day that does not exist in its
-    // month ("2026-02-31"), which days_from_civil would silently roll over
-    // into the next month. Requiring an exact round-trip through the
-    // formatter makes this function a true inverse: any input that is not
-    // the canonical rendering of the instant it denotes is refused.
-    (format_unix_iso8601(secs) == s).then_some(secs)
 }
 
 /// Format Unix seconds as `YYYY-MM-DDTHH:MM:SSZ` (no leap-second handling).
@@ -987,6 +758,12 @@ mod tests {
         _lock: std::sync::MutexGuard<'static, ()>,
     }
 
+    impl Drop for HomeGuard {
+        fn drop(&mut self) {
+            unsafe { std::env::remove_var("HUITZO_HOME") };
+        }
+    }
+
     fn temp_home() -> HomeGuard {
         let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
@@ -1002,15 +779,42 @@ mod tests {
     }
 
     #[test]
-    fn fingerprint_is_stable_and_grouped() {
+    fn fingerprint_uses_the_cli_display_form() {
         let key = make_key();
         let fp = fingerprint(&key);
-        assert!(fp.starts_with("SHA256:"));
-        // 16 bytes → 32 hex chars → 8 groups of 4 chars.
-        let groups: Vec<&str> = fp.trim_start_matches("SHA256:").split(':').collect();
-        assert_eq!(groups.len(), 8);
-        for g in groups {
-            assert_eq!(g.len(), 4);
+        let groups: Vec<&str> = fp.strip_prefix("SHA256:").unwrap().split(':').collect();
+        assert_eq!(
+            groups.iter().map(|g| g.len()).collect::<Vec<_>>(),
+            [7, 7, 7, 7, 4]
+        );
+        // The groups are the first 32 hex chars of the full digest.
+        assert_eq!(groups.concat(), key_sha256_hex(&key)[..32]);
+    }
+
+    #[test]
+    fn fingerprint_matches_every_cli_spelling_and_nothing_else() {
+        let key = make_key();
+        let full = key_sha256_hex(&key);
+        for good in [
+            fingerprint(&key),
+            fingerprint(&key).to_lowercase(),
+            format!("sha256:{full}"),
+            format!("SHA256:{}", full.to_uppercase()),
+            full.clone(),
+            format!("  {full}\n"),
+        ] {
+            assert!(fingerprint_matches(&key, &good), "{good:?} must match");
+        }
+        let other = make_key();
+        for bad in [
+            String::new(),
+            "   ".to_string(),
+            fingerprint(&other),
+            key_sha256_hex(&other),
+            full[..32].to_string(),
+            format!("sha256:{}", &full[..63]),
+        ] {
+            assert!(!fingerprint_matches(&key, &bad), "{bad:?} must not match");
         }
     }
 
@@ -1024,43 +828,118 @@ mod tests {
     fn pin_or_load_first_use_writes_files() {
         let _home = temp_home();
         let key = make_key();
-        let pinned = pin_or_load("test.example", &key, false).unwrap();
+        let pinned = pin_or_load("test.example", &key).unwrap();
         assert_eq!(pinned.metadata.issuer, "test.example");
         assert!(dirs::pinned_key_path("test.example").exists());
         assert!(dirs::trust_meta_path("test.example").exists());
-        unsafe { std::env::remove_var("HUITZO_HOME") };
     }
 
     #[test]
     fn pin_or_load_returns_existing_on_match() {
         let _home = temp_home();
         let key = make_key();
-        let first = pin_or_load("test.example", &key, false).unwrap();
-        let second = pin_or_load("test.example", &key, false).unwrap();
+        let first = pin_or_load("test.example", &key).unwrap();
+        let second = pin_or_load("test.example", &key).unwrap();
         assert_eq!(first.metadata.first_seen, second.metadata.first_seen);
-        unsafe { std::env::remove_var("HUITZO_HOME") };
     }
 
     #[test]
     fn pin_or_load_rejects_mismatch() {
         let _home = temp_home();
         let original = make_key();
-        let _ = pin_or_load("test.example", &original, false).unwrap();
-        let attacker = make_key();
-        let err = pin_or_load("test.example", &attacker, false).unwrap_err();
+        pin_or_load("test.example", &original).unwrap();
+        let served = make_key();
+        let err = pin_or_load("test.example", &served).unwrap_err();
         assert!(matches!(err, Error::TrustViolation { .. }));
-        unsafe { std::env::remove_var("HUITZO_HOME") };
+        // The mismatch shows no spelling of the served key that
+        // `--fingerprint` would accept, so it cannot be pasted back in.
+        let msg = err.to_string();
+        for spelling in key_fingerprints(&served) {
+            assert!(!msg.to_lowercase().contains(&spelling), "{msg}");
+        }
+        for line in msg.lines() {
+            for token in line.split_whitespace() {
+                assert!(!fingerprint_matches(&served, token), "{line}");
+            }
+        }
+        assert_eq!(
+            load_pinned("test.example").unwrap().unwrap().key,
+            original,
+            "a mismatch must not touch the pin"
+        );
     }
 
     #[test]
-    fn pin_or_load_force_rotate_overwrites() {
+    fn rotate_confirmed_requires_a_fingerprint() {
         let _home = temp_home();
         let original = make_key();
-        let _ = pin_or_load("test.example", &original, false).unwrap();
+        pin_or_load("test.example", &original).unwrap();
         let new_key = make_key();
-        let rotated = pin_or_load("test.example", &new_key, true).unwrap();
-        assert_eq!(rotated.key.as_bytes(), new_key.as_bytes());
-        unsafe { std::env::remove_var("HUITZO_HOME") };
+        for empty in ["", "  "] {
+            let err = rotate_confirmed("test.example", &new_key, empty).unwrap_err();
+            assert!(matches!(err, Error::FingerprintRequired), "{err:?}");
+        }
+        assert_eq!(load_pinned("test.example").unwrap().unwrap().key, original);
+    }
+
+    #[test]
+    fn rotate_confirmed_refuses_a_wrong_fingerprint() {
+        let _home = temp_home();
+        let original = make_key();
+        pin_or_load("test.example", &original).unwrap();
+        let served = make_key();
+        // The fingerprint the user was given names some other key.
+        let err = rotate_confirmed("test.example", &served, &fingerprint(&make_key())).unwrap_err();
+        assert!(matches!(err, Error::FingerprintMismatch { .. }), "{err:?}");
+        // Neither the served key's fingerprint nor the stored one is echoed.
+        let msg = err.to_string();
+        assert!(!msg.contains(&fingerprint(&served)), "{msg}");
+        assert_eq!(load_pinned("test.example").unwrap().unwrap().key, original);
+    }
+
+    #[test]
+    fn rotate_confirmed_moves_the_pin_and_keeps_first_seen() {
+        let _home = temp_home();
+        let original = make_key();
+        let first_seen = pin_or_load("test.example", &original)
+            .unwrap()
+            .metadata
+            .first_seen;
+        let new_key = make_key();
+        let out = rotate_confirmed(
+            "test.example",
+            &new_key,
+            &format!("sha256:{}", key_sha256_hex(&new_key)),
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            RotateOutcome::Rotated {
+                previous: Some(fingerprint(&original))
+            }
+        );
+        let loaded = load_pinned("test.example").unwrap().unwrap();
+        assert_eq!(loaded.key, new_key);
+        assert_eq!(loaded.metadata.first_seen, first_seen);
+        // The old key is now the mismatch.
+        assert!(matches!(
+            pin_or_load("test.example", &original).unwrap_err(),
+            Error::TrustViolation { .. }
+        ));
+        // And confirming the same key again writes nothing.
+        assert_eq!(
+            rotate_confirmed("test.example", &new_key, &fingerprint(&new_key)).unwrap(),
+            RotateOutcome::AlreadyPinned
+        );
+    }
+
+    #[test]
+    fn rotate_confirmed_with_no_pin_creates_it() {
+        let _home = temp_home();
+        let key = make_key();
+        let out = rotate_confirmed("test.example", &key, &fingerprint(&key)).unwrap();
+        assert_eq!(out, RotateOutcome::Rotated { previous: None });
+        assert_eq!(load_pinned("test.example").unwrap().unwrap().key, key);
     }
 
     #[test]
@@ -1084,419 +963,23 @@ mod tests {
         assert!(s.starts_with("2026-"));
     }
 
-    // ---- #26: overlap-window rotation -----------------------------------
-
-    fn make_signer() -> SigningKey {
-        SigningKey::generate(&mut OsRng)
-    }
-
-    fn deadline_in(secs: i64) -> String {
-        format_unix_iso8601((now_unix() as i64 + secs).max(0) as u64)
-    }
-
-    /// Build a valid offer: `attestor` signs, `next` is the key offered.
-    fn offer_from(
-        host: &str,
-        current: &VerifyingKey,
-        attestor: &SigningKey,
-        next: &VerifyingKey,
-        not_after: &str,
-    ) -> RotationOffer {
-        use ed25519_dalek::Signer;
-        let msg =
-            canonical_rotation_message(host, &encode_key(current), &encode_key(next), not_after)
-                .unwrap();
-        RotationOffer {
-            next_key: *next,
-            not_after: not_after.to_string(),
-            attestation: attestor.sign(&msg),
-        }
-    }
-
-    #[test]
-    fn parse_iso8601_utc_inverts_the_formatter() {
-        for secs in [0u64, 1_779_926_400, 1_000_000_000, 253_370_764_800] {
-            let formatted = format_unix_iso8601(secs);
-            assert_eq!(parse_iso8601_utc(&formatted), Some(secs), "{formatted}");
-        }
-    }
-
-    #[test]
-    fn parse_iso8601_utc_rejects_non_canonical_forms() {
-        for bad in [
-            "",
-            "2026-09-10",
-            "2026-09-10T00:00:00",       // no Z
-            "2026-09-10T00:00:00z",      // lowercase
-            "2026-09-10T00:00:00+00:00", // offset
-            "2026-09-10T00:00:00.000Z",  // fractional
-            "2026-13-10T00:00:00Z",      // month 13
-            "2026-09-10T24:00:00Z",      // hour 24
-            "2026-09-10T00:60:00Z",      // minute 60
-            "20x6-09-10T00:00:00Z",      // non-digit
-            "1969-12-31T23:59:59Z",      // pre-epoch
-        ] {
-            assert_eq!(parse_iso8601_utc(bad), None, "accepted {bad:?}");
-        }
-    }
-
-    #[test]
-    fn canonical_rotation_message_is_framed_and_domain_separated() {
-        let msg = canonical_rotation_message("h", "cur", "next", "2026-09-10T00:00:00Z").unwrap();
-        assert_eq!(
-            msg,
-            b"huitzo-key-rotation:v1\nh\ncur\nnext\n2026-09-10T00:00:00Z\n"
-        );
-    }
-
-    #[test]
-    fn canonical_rotation_message_framing_removes_boundary_ambiguity() {
-        // Unframed, ("ab","cd") and ("a","bcd") concatenate identically —
-        // one signature would authorise two different (host, key) pairs.
-        let unframed_a = format!("{}{}", "ab", "cd");
-        let unframed_b = format!("{}{}", "a", "bcd");
-        assert_eq!(unframed_a, unframed_b);
-
-        let framed_a = canonical_rotation_message("ab", "cd", "n", "d").unwrap();
-        let framed_b = canonical_rotation_message("a", "bcd", "n", "d").unwrap();
-        assert_ne!(framed_a, framed_b);
-    }
-
-    #[test]
-    fn canonical_rotation_message_rejects_line_breaks_and_empties() {
-        assert!(canonical_rotation_message("a\nb", "c", "n", "d").is_err());
-        assert!(canonical_rotation_message("a", "c\rd", "n", "d").is_err());
-        assert!(canonical_rotation_message("", "c", "n", "d").is_err());
-    }
-
-    #[test]
-    fn offer_is_ignored_on_first_use() {
-        let _home = temp_home();
-        let current = make_signer();
-        let next = make_signer();
-        let pinned = pin_or_load("test.example", &current.verifying_key(), false).unwrap();
-        assert!(pinned.first_use);
-
-        let offer = offer_from(
-            "test.example",
-            &current.verifying_key(),
-            &current,
-            &next.verifying_key(),
-            &deadline_in(3600),
-        );
-        let out = apply_rotation("test.example", pinned, Some(&offer), None).unwrap();
-        assert!(
-            out.metadata.rotation.is_none(),
-            "TOFU first contact must not open an overlap window"
-        );
-        unsafe { std::env::remove_var("HUITZO_HOME") };
-    }
-
-    #[test]
-    fn attested_offer_opens_overlap_and_notifies_once() {
-        let _home = temp_home();
-        let current = make_signer();
-        let next = make_signer();
-        let host = "test.example";
-        pin_or_load(host, &current.verifying_key(), false).unwrap();
-
-        let not_after = deadline_in(7 * 86_400);
-        let offer = offer_from(
-            host,
-            &current.verifying_key(),
-            &current,
-            &next.verifying_key(),
-            &not_after,
-        );
-
-        // Second contact: the offer is now attested by a key already on disk.
-        let pinned = pin_or_load(host, &current.verifying_key(), false).unwrap();
-        let out = apply_rotation(host, pinned, Some(&offer), None).unwrap();
-        let rotation = out.metadata.rotation.expect("overlap recorded");
-        assert_eq!(rotation.next_public_key, encode_key(&next.verifying_key()));
-        assert_eq!(rotation.not_after, not_after);
-        assert!(rotation.notice_shown, "notice must be marked as shown");
-
-        // Re-advertising the identical offer must not reset the notice flag
-        // and must not rewrite the window.
-        let pinned = pin_or_load(host, &current.verifying_key(), false).unwrap();
-        let out = apply_rotation(host, pinned, Some(&offer), None).unwrap();
-        let rotation2 = out.metadata.rotation.expect("overlap still recorded");
-        assert_eq!(rotation2.accepted_at, rotation.accepted_at);
-        assert!(rotation2.notice_shown);
-        unsafe { std::env::remove_var("HUITZO_HOME") };
-    }
-
-    #[test]
-    fn offer_attested_by_wrong_key_is_refused() {
-        let _home = temp_home();
-        let current = make_signer();
-        let attacker = make_signer();
-        let next = make_signer();
-        let host = "test.example";
-        pin_or_load(host, &current.verifying_key(), false).unwrap();
-
-        // Attacker signs the attestation with a key we never pinned.
-        let forged = offer_from(
-            host,
-            &current.verifying_key(),
-            &attacker,
-            &next.verifying_key(),
-            &deadline_in(7 * 86_400),
-        );
-        let pinned = pin_or_load(host, &current.verifying_key(), false).unwrap();
-        let out = apply_rotation(host, pinned, Some(&forged), None).unwrap();
-        assert!(out.metadata.rotation.is_none());
-
-        // ... and the forged next key stays untrusted.
-        let err = pin_or_load(host, &next.verifying_key(), false).unwrap_err();
-        assert!(matches!(err, Error::TrustViolation { .. }));
-        unsafe { std::env::remove_var("HUITZO_HOME") };
-    }
-
-    #[test]
-    fn offer_bound_to_another_host_is_refused() {
-        let _home = temp_home();
-        let current = make_signer();
-        let next = make_signer();
-        pin_or_load("test.example", &current.verifying_key(), false).unwrap();
-
-        // Legitimately attested — but for a different deployment host.
-        let offer = offer_from(
-            "other.example",
-            &current.verifying_key(),
-            &current,
-            &next.verifying_key(),
-            &deadline_in(7 * 86_400),
-        );
-        let pinned = pin_or_load("test.example", &current.verifying_key(), false).unwrap();
-        let out = apply_rotation("test.example", pinned, Some(&offer), None).unwrap();
-        assert!(out.metadata.rotation.is_none());
-        unsafe { std::env::remove_var("HUITZO_HOME") };
-    }
-
-    #[test]
-    fn offer_outside_the_bounded_window_is_refused() {
-        let _home = temp_home();
-        let current = make_signer();
-        let next = make_signer();
-        let host = "test.example";
-        pin_or_load(host, &current.verifying_key(), false).unwrap();
-
-        for not_after in [deadline_in(-60), deadline_in(120 * 86_400)] {
-            let offer = offer_from(
-                host,
-                &current.verifying_key(),
-                &current,
-                &next.verifying_key(),
-                &not_after,
-            );
-            let pinned = pin_or_load(host, &current.verifying_key(), false).unwrap();
-            let out = apply_rotation(host, pinned, Some(&offer), None).unwrap();
-            assert!(
-                out.metadata.rotation.is_none(),
-                "accepted out-of-bounds deadline {not_after}"
-            );
-        }
-        unsafe { std::env::remove_var("HUITZO_HOME") };
-    }
-
-    #[test]
-    fn an_offer_naming_the_current_key_is_refused() {
-        let _home = temp_home();
-        let current = make_signer();
-        let host = "test.example";
-        pin_or_load(host, &current.verifying_key(), false).unwrap();
-
-        // A deployment re-affirming its own key, or a rollout script that
-        // computed "next" from the wrong source. There is nothing to
-        // rotate to, so no window may be opened.
-        let offer = offer_from(
-            host,
-            &current.verifying_key(),
-            &current,
-            &current.verifying_key(),
-            &deadline_in(7 * 86_400),
-        );
-        let pinned = pin_or_load(host, &current.verifying_key(), false).unwrap();
-        let out = apply_rotation(host, pinned, Some(&offer), None).unwrap();
-        assert!(out.metadata.rotation.is_none());
-        unsafe { std::env::remove_var("HUITZO_HOME") };
-    }
-
-    #[test]
-    fn a_second_different_offer_does_not_chain() {
-        let _home = temp_home();
-        let current = make_signer();
-        let next = make_signer();
-        let third = make_signer();
-        let host = "test.example";
-        pin_or_load(host, &current.verifying_key(), false).unwrap();
-
-        let not_after = deadline_in(7 * 86_400);
-        let first = offer_from(
-            host,
-            &current.verifying_key(),
-            &current,
-            &next.verifying_key(),
-            &not_after,
-        );
-        let pinned = pin_or_load(host, &current.verifying_key(), false).unwrap();
-        apply_rotation(host, pinned, Some(&first), None).unwrap();
-
-        let second = offer_from(
-            host,
-            &current.verifying_key(),
-            &current,
-            &third.verifying_key(),
-            &not_after,
-        );
-        let pinned = pin_or_load(host, &current.verifying_key(), false).unwrap();
-        let out = apply_rotation(host, pinned, Some(&second), None).unwrap();
-        let rotation = out.metadata.rotation.unwrap();
-        assert_eq!(
-            rotation.next_public_key,
-            encode_key(&next.verifying_key()),
-            "the live overlap must not be replaced by a second offer"
-        );
-        // The third key is not in the accepted set.
-        let err = pin_or_load(host, &third.verifying_key(), false).unwrap_err();
-        assert!(matches!(err, Error::TrustViolation { .. }));
-        unsafe { std::env::remove_var("HUITZO_HOME") };
-    }
-
-    #[test]
-    fn using_the_next_key_promotes_it_and_prunes_the_old() {
-        let _home = temp_home();
-        let current = make_signer();
-        let next = make_signer();
-        let host = "test.example";
-        let first = pin_or_load(host, &current.verifying_key(), false).unwrap();
-        let first_seen = first.metadata.first_seen.clone();
-
-        let offer = offer_from(
-            host,
-            &current.verifying_key(),
-            &current,
-            &next.verifying_key(),
-            &deadline_in(7 * 86_400),
-        );
-        let pinned = pin_or_load(host, &current.verifying_key(), false).unwrap();
-        apply_rotation(host, pinned, Some(&offer), None).unwrap();
-
-        // Deployment cuts over: a document arrives advertising the next key.
-        let pinned = pin_or_load(host, &next.verifying_key(), false).unwrap();
-        assert_eq!(pinned.key.as_bytes(), next.verifying_key().as_bytes());
-        let out = apply_rotation(host, pinned, None, None).unwrap();
-        assert!(out.metadata.rotation.is_none(), "overlap must be pruned");
-        assert_eq!(out.metadata.fingerprint, fingerprint(&next.verifying_key()));
-        assert_eq!(
-            out.metadata.first_seen, first_seen,
-            "first_seen describes the deployment, not the key"
-        );
-
-        // The pubkey file on disk is now the new key...
-        assert_eq!(
-            fs::read(dirs::pinned_key_path(host)).unwrap(),
-            next.verifying_key().as_bytes()
-        );
-        // ... and the retired key is refused: no downgrade back to it.
-        let err = pin_or_load(host, &current.verifying_key(), false).unwrap_err();
-        assert!(matches!(err, Error::TrustViolation { .. }));
-        unsafe { std::env::remove_var("HUITZO_HOME") };
-    }
-
-    #[test]
-    fn overlap_is_discarded_at_the_deadline() {
-        let _home = temp_home();
-        let current = make_signer();
-        let next = make_signer();
-        let host = "test.example";
-        pin_or_load(host, &current.verifying_key(), false).unwrap();
-
-        let offer = offer_from(
-            host,
-            &current.verifying_key(),
-            &current,
-            &next.verifying_key(),
-            &deadline_in(7 * 86_400),
-        );
-        let pinned = pin_or_load(host, &current.verifying_key(), false).unwrap();
-        apply_rotation(host, pinned, Some(&offer), None).unwrap();
-
-        // Rewrite the sidecar as if the window had closed. (Faster and more
-        // deterministic than waiting; the expiry path reads only not_after.)
-        let mut metadata = load_pinned(host).unwrap().unwrap().metadata;
-        metadata.rotation.as_mut().unwrap().not_after = deadline_in(-1);
-        write_metadata(host, &metadata).unwrap();
-
-        // The next key is no longer acceptable...
-        let err = pin_or_load(host, &next.verifying_key(), false).unwrap_err();
-        assert!(matches!(err, Error::TrustViolation { .. }));
-        // ... the old key still is, and the expired window is gone from disk.
-        let still = pin_or_load(host, &current.verifying_key(), false).unwrap();
-        assert!(still.metadata.rotation.is_none());
-        unsafe { std::env::remove_var("HUITZO_HOME") };
-    }
-
-    #[test]
-    fn unparseable_deadline_on_disk_expires_the_overlap() {
-        let _home = temp_home();
-        let current = make_signer();
-        let next = make_signer();
-        let host = "test.example";
-        pin_or_load(host, &current.verifying_key(), false).unwrap();
-
-        let offer = offer_from(
-            host,
-            &current.verifying_key(),
-            &current,
-            &next.verifying_key(),
-            &deadline_in(7 * 86_400),
-        );
-        let pinned = pin_or_load(host, &current.verifying_key(), false).unwrap();
-        apply_rotation(host, pinned, Some(&offer), None).unwrap();
-
-        let mut metadata = load_pinned(host).unwrap().unwrap().metadata;
-        metadata.rotation.as_mut().unwrap().not_after = "whenever".to_string();
-        write_metadata(host, &metadata).unwrap();
-
-        let err = pin_or_load(host, &next.verifying_key(), false).unwrap_err();
-        assert!(matches!(err, Error::TrustViolation { .. }));
-        unsafe { std::env::remove_var("HUITZO_HOME") };
-    }
-
-    #[test]
-    fn parse_iso8601_utc_rejects_days_that_do_not_exist() {
-        for bad in [
-            "2026-02-30T00:00:00Z",
-            "2026-02-31T00:00:00Z",
-            "2026-04-31T00:00:00Z",
-            "2026-06-31T00:00:00Z",
-            "2026-09-31T00:00:00Z",
-            "2026-11-31T00:00:00Z",
-            "2026-02-29T00:00:00Z", // 2026 is not a leap year
-        ] {
-            assert_eq!(parse_iso8601_utc(bad), None, "accepted {bad}");
-        }
-        // Real leap day still parses.
-        assert!(parse_iso8601_utc("2028-02-29T00:00:00Z").is_some());
-    }
-
     #[test]
     fn write_atomic_stages_each_trust_file_under_its_own_name() {
         let _home = temp_home();
         let host = "test.example";
         let key = make_key();
-        pin_or_load(host, &key, false).unwrap();
+        pin_or_load(host, &key).unwrap();
 
         // `with_extension("tmp")` would map <host>.pubkey and <host>.json
-        // onto one staging path; they must not collide.
-        let name = |p: &std::path::Path| p.file_name().unwrap().to_str().unwrap().to_string();
-        let pid = std::process::id();
-        let key_tmp = format!("{}.{pid}.tmp", name(&dirs::pinned_key_path(host)));
-        let meta_tmp = format!("{}.{pid}.tmp", name(&dirs::trust_meta_path(host)));
-        assert_ne!(key_tmp, meta_tmp);
+        // onto one staging path; they must not collide, and two writes of
+        // one file must not share a staging name either.
+        let a = stage(&dirs::pinned_key_path(host), b"a").unwrap();
+        let b = stage(&dirs::trust_meta_path(host), b"b").unwrap();
+        let c = stage(&dirs::trust_meta_path(host), b"c").unwrap();
+        assert!(a != b && b != c && a != c, "{a:?} {b:?} {c:?}");
+        for tmp in [a, b, c] {
+            fs::remove_file(tmp).unwrap();
+        }
 
         // And nothing is left behind after a successful write.
         let leftovers: Vec<_> = fs::read_dir(dirs::trust_dir())
@@ -1506,79 +989,6 @@ mod tests {
             .filter(|n| n.ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty(), "stray staging files: {leftovers:?}");
-        unsafe { std::env::remove_var("HUITZO_HOME") };
-    }
-
-    #[test]
-    fn re_advertising_the_same_key_moves_the_deadline_without_renotifying() {
-        let _home = temp_home();
-        let current = make_signer();
-        let next = make_signer();
-        let host = "test.example";
-        pin_or_load(host, &current.verifying_key(), false).unwrap();
-
-        let short = deadline_in(7 * 86_400);
-        let offer = offer_from(
-            host,
-            &current.verifying_key(),
-            &current,
-            &next.verifying_key(),
-            &short,
-        );
-        let pinned = pin_or_load(host, &current.verifying_key(), false).unwrap();
-        let out = apply_rotation(host, pinned, Some(&offer), None).unwrap();
-        assert_eq!(out.metadata.rotation.unwrap().not_after, short);
-
-        // Deployment extends the window, re-attesting over the new deadline.
-        let long = deadline_in(30 * 86_400);
-        let extended = offer_from(
-            host,
-            &current.verifying_key(),
-            &current,
-            &next.verifying_key(),
-            &long,
-        );
-        let pinned = pin_or_load(host, &current.verifying_key(), false).unwrap();
-        let out = apply_rotation(host, pinned, Some(&extended), None).unwrap();
-        let rotation = out.metadata.rotation.unwrap();
-        assert_eq!(rotation.not_after, long);
-        assert_eq!(rotation.next_public_key, encode_key(&next.verifying_key()));
-        assert!(
-            rotation.notice_shown,
-            "extending a window must not re-notify the operator"
-        );
-        unsafe { std::env::remove_var("HUITZO_HOME") };
-    }
-
-    #[test]
-    fn a_stale_acceptance_expires_the_window_even_if_the_deadline_is_future() {
-        let _home = temp_home();
-        let current = make_signer();
-        let next = make_signer();
-        let host = "test.example";
-        pin_or_load(host, &current.verifying_key(), false).unwrap();
-
-        let offer = offer_from(
-            host,
-            &current.verifying_key(),
-            &current,
-            &next.verifying_key(),
-            &deadline_in(30 * 86_400),
-        );
-        let pinned = pin_or_load(host, &current.verifying_key(), false).unwrap();
-        apply_rotation(host, pinned, Some(&offer), None).unwrap();
-
-        // Simulate a clock rolled back behind the deadline: accepted_at is
-        // now more than MAX_OVERLAP_SECS in the past, so our own bound
-        // closes the window regardless of what the deployment signed.
-        let mut metadata = load_pinned(host).unwrap().unwrap().metadata;
-        metadata.rotation.as_mut().unwrap().accepted_at =
-            deadline_in(-(MAX_OVERLAP_SECS as i64) - 60);
-        write_metadata(host, &metadata).unwrap();
-
-        let err = pin_or_load(host, &next.verifying_key(), false).unwrap_err();
-        assert!(matches!(err, Error::TrustViolation { .. }));
-        unsafe { std::env::remove_var("HUITZO_HOME") };
     }
 
     #[test]
@@ -1586,7 +996,7 @@ mod tests {
         let _home = temp_home();
         let key = make_key();
         let host = "test.example";
-        pin_or_load(host, &key, false).unwrap();
+        pin_or_load(host, &key).unwrap();
 
         // Hand-edit the sidecar to claim a different key.
         let mut metadata = load_pinned(host).unwrap().unwrap().metadata;
@@ -1595,135 +1005,288 @@ mod tests {
 
         let loaded = load_pinned(host).unwrap().unwrap();
         assert_eq!(loaded.metadata.fingerprint, fingerprint(&key));
-        unsafe { std::env::remove_var("HUITZO_HOME") };
     }
 
     #[test]
-    fn rotation_attested_by_a_superseded_key_is_dropped_on_load() {
+    fn a_legacy_rotation_record_in_the_sidecar_admits_nothing() {
         let _home = temp_home();
-        let old = make_signer();
-        let new = make_signer();
-        let third = make_signer();
         let host = "test.example";
-        pin_or_load(host, &old.verifying_key(), false).unwrap();
-
-        // `old` legitimately nominates `third` ...
-        let offer = offer_from(
-            host,
-            &old.verifying_key(),
-            &old,
-            &third.verifying_key(),
-            &deadline_in(30 * 86_400),
-        );
-        let pinned = pin_or_load(host, &old.verifying_key(), false).unwrap();
-        apply_rotation(host, pinned, Some(&offer), None).unwrap();
-
-        // ... then a concurrent writer replaces the pinned key with `new`
-        // without clearing the sidecar. The record is now attested by a key
-        // that is no longer pinned, so it must not be honoured.
-        write_pinned_key(host, &new.verifying_key()).unwrap();
-
-        let loaded = load_pinned(host).unwrap().unwrap();
-        assert!(loaded.metadata.rotation.is_none());
-        let err = pin_or_load(host, &third.verifying_key(), false).unwrap_err();
-        assert!(matches!(err, Error::TrustViolation { .. }));
-        unsafe { std::env::remove_var("HUITZO_HOME") };
-    }
-
-    #[test]
-    fn rotation_naming_the_already_pinned_key_is_dropped_on_load() {
-        let _home = temp_home();
-        let current = make_signer();
-        let next = make_signer();
-        let host = "test.example";
-        pin_or_load(host, &current.verifying_key(), false).unwrap();
-
-        let offer = offer_from(
-            host,
-            &current.verifying_key(),
-            &current,
-            &next.verifying_key(),
-            &deadline_in(30 * 86_400),
-        );
-        let pinned = pin_or_load(host, &current.verifying_key(), false).unwrap();
-        apply_rotation(host, pinned, Some(&offer), None).unwrap();
-
-        // Simulate a kill between the promotion's two writes: the pubkey
-        // file is already the next key, the sidecar still points at it.
-        write_pinned_key(host, &next.verifying_key()).unwrap();
-
-        let loaded = load_pinned(host).unwrap().unwrap();
-        assert!(
-            loaded.metadata.rotation.is_none(),
-            "a rotation to the key already pinned is vacuous"
-        );
-        // Converges silently — no second promotion, no repeated notice.
-        let pinned = pin_or_load(host, &next.verifying_key(), false).unwrap();
-        let out = apply_rotation(host, pinned, None, None).unwrap();
-        assert!(out.metadata.rotation.is_none());
-        unsafe { std::env::remove_var("HUITZO_HOME") };
-    }
-
-    #[test]
-    fn a_clock_regressed_behind_acceptance_expires_the_window() {
-        let _home = temp_home();
-        let current = make_signer();
-        let next = make_signer();
-        let host = "test.example";
-        pin_or_load(host, &current.verifying_key(), false).unwrap();
-
-        let offer = offer_from(
-            host,
-            &current.verifying_key(),
-            &current,
-            &next.verifying_key(),
-            &deadline_in(30 * 86_400),
-        );
-        let pinned = pin_or_load(host, &current.verifying_key(), false).unwrap();
-        apply_rotation(host, pinned, Some(&offer), None).unwrap();
-
-        // The clock regresses to a point AFTER the sanity floor but BEFORE
-        // the acceptance — a BIOS fallback date, an older VM snapshot, a
-        // stale NTP reference. Modelled by moving `accepted_at` into the
-        // future; the deadline is left well ahead, so this check is the
-        // only thing that can close the window.
-        let mut metadata = load_pinned(host).unwrap().unwrap().metadata;
-        let rotation = metadata.rotation.as_mut().unwrap();
-        rotation.accepted_at = deadline_in(3_600);
-        assert!(
-            parse_iso8601_utc(&rotation.not_after).unwrap() > now_unix(),
-            "the deadline must still be in the future for this to isolate the clock check"
-        );
-        write_metadata(host, &metadata).unwrap();
-
-        let err = pin_or_load(host, &next.verifying_key(), false).unwrap_err();
-        assert!(matches!(err, Error::TrustViolation { .. }));
-        // The old key keeps working, and the window is gone.
-        let still = pin_or_load(host, &current.verifying_key(), false).unwrap();
-        assert!(still.metadata.rotation.is_none());
-        unsafe { std::env::remove_var("HUITZO_HOME") };
-    }
-
-    #[test]
-    fn legacy_single_key_sidecar_still_loads() {
-        let _home = temp_home();
         let key = make_key();
-        pin_or_load("test.example", &key, false).unwrap();
+        let successor = make_key();
+        pin_or_load(host, &key).unwrap();
 
-        // Overwrite the sidecar with the exact pre-#26 shape.
-        let legacy = format!(
-            r#"{{"fingerprint":"{}","first_seen":"2026-01-01T00:00:00Z","issuer":"test.example"}}"#,
-            fingerprint(&key)
-        );
-        fs::write(dirs::trust_meta_path("test.example"), legacy).unwrap();
+        // The exact shape a 0.3.x launcher wrote for a LIVE overlap window,
+        // inside that launcher's own bounds: accepted a day ago (its window
+        // closed 90 days after acceptance) and ending in 30 days (it refused
+        // deadlines more than 90 days out). 0.3.x would accept `successor`
+        // from this file.
+        let now = now_unix();
+        let legacy = serde_json::json!({
+            "fingerprint": fingerprint(&key),
+            "first_seen": "2026-01-01T00:00:00Z",
+            "issuer": host,
+            "rotation": {
+                "next_fingerprint": fingerprint(&successor),
+                "next_public_key": BASE64.encode(successor.as_bytes()),
+                "not_after": format_unix_iso8601(now + 30 * 86_400),
+                "accepted_at": format_unix_iso8601(now - 86_400),
+                "attested_by": BASE64.encode(key.as_bytes()),
+                "notice_shown": true
+            }
+        });
+        fs::write(dirs::trust_meta_path(host), legacy.to_string()).unwrap();
 
-        let loaded = load_pinned("test.example").unwrap().unwrap();
-        assert!(loaded.metadata.rotation.is_none());
+        let loaded = load_pinned(host).unwrap().unwrap();
         assert_eq!(loaded.metadata.first_seen, "2026-01-01T00:00:00Z");
-        // Behaves exactly as before: match passes, mismatch is a violation.
-        pin_or_load("test.example", &key, false).unwrap();
-        let err = pin_or_load("test.example", &make_key(), false).unwrap_err();
+        pin_or_load(host, &key).unwrap();
+        let err = pin_or_load(host, &successor).unwrap_err();
         assert!(matches!(err, Error::TrustViolation { .. }));
-        unsafe { std::env::remove_var("HUITZO_HOME") };
+        assert_eq!(load_pinned(host).unwrap().unwrap().key, key);
+    }
+
+    /// Codex B1: a TOFU reader checks "no pin", stalls, and a confirmed
+    /// rotation pins the advisory key in that window. The stalled first-use
+    /// write must not replace the confirmed pin; it is a mismatch.
+    #[test]
+    fn a_stalled_first_use_cannot_overwrite_a_confirmed_rotation() {
+        let _home = temp_home();
+        let host = "test.example";
+        let confirmed = make_key();
+        let unconfirmed = make_key();
+
+        let err = pin_or_load_with(
+            host,
+            &unconfirmed,
+            || {
+                assert!(load_pinned(host).unwrap().is_none());
+                rotate_confirmed(host, &confirmed, &fingerprint(&confirmed)).unwrap();
+            },
+            || {},
+        )
+        .unwrap_err();
+
+        assert!(matches!(err, Error::TrustViolation { .. }), "{err:?}");
+        let pinned = load_pinned(host).unwrap().unwrap();
+        assert_eq!(pinned.key, confirmed);
+        assert_eq!(pinned.metadata.fingerprint, fingerprint(&confirmed));
+    }
+
+    /// The same window, when the other writer pinned the same key: fine.
+    #[test]
+    fn a_first_use_that_lost_the_race_to_the_same_key_succeeds() {
+        let _home = temp_home();
+        let host = "test.example";
+        let key = make_key();
+        let pinned = pin_or_load_with(
+            host,
+            &key,
+            || {
+                create_pin_if_absent(host, &key, false, || {}).unwrap();
+            },
+            || {},
+        )
+        .unwrap();
+        assert_eq!(pinned.key, key);
+    }
+
+    /// A rotation swaps only the pin it read. Another rotation that lands
+    /// between its read and its swap wins; this one refuses and writes
+    /// nothing.
+    #[test]
+    fn rotation_is_a_compare_and_swap_against_the_pin_it_read() {
+        let _home = temp_home();
+        let host = "test.example";
+        let original = make_key();
+        pin_or_load(host, &original).unwrap();
+        let first = make_key();
+        let second = make_key();
+
+        let err = rotate_confirmed_with(host, &second, &fingerprint(&second), || {
+            rotate_confirmed(host, &first, &fingerprint(&first)).unwrap();
+        })
+        .unwrap_err();
+
+        assert!(matches!(err, Error::TrustRotate(_)), "{err:?}");
+        assert!(err.to_string().contains("changed while rotating"), "{err}");
+        assert_eq!(load_pinned(host).unwrap().unwrap().key, first);
+        // The lock was released: a fresh attempt goes through.
+        rotate_confirmed(host, &second, &fingerprint(&second)).unwrap();
+        assert_eq!(load_pinned(host).unwrap().unwrap().key, second);
+    }
+
+    /// A rotation that read "no pin" does not replace a first-use pin that
+    /// appeared before its swap.
+    #[test]
+    fn rotation_from_no_pin_does_not_replace_a_pin_that_appeared() {
+        let _home = temp_home();
+        let host = "test.example";
+        let confirmed = make_key();
+        let tofu = make_key();
+        let err = rotate_confirmed_with(host, &confirmed, &fingerprint(&confirmed), || {
+            pin_or_load(host, &tofu).unwrap();
+        })
+        .unwrap_err();
+        assert!(matches!(err, Error::TrustRotate(_)), "{err:?}");
+        assert_eq!(load_pinned(host).unwrap().unwrap().key, tofu);
+    }
+
+    /// A held rotation lock refuses a second rotation, which then names it.
+    #[test]
+    fn a_held_rotation_lock_is_refused_and_named() {
+        let _home = temp_home();
+        let host = "test.example";
+        let original = make_key();
+        pin_or_load(host, &original).unwrap();
+        let _held = RotationLock::acquire(host).unwrap();
+        let new_key = make_key();
+        let err = rotate_confirmed(host, &new_key, &fingerprint(&new_key)).unwrap_err();
+        assert!(err.to_string().contains(".lock"), "{err}");
+        assert_eq!(load_pinned(host).unwrap().unwrap().key, original);
+    }
+
+    #[test]
+    fn create_new_atomic_never_replaces_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pin");
+        assert!(create_new_atomic(&path, b"first").unwrap());
+        assert!(!create_new_atomic(&path, b"second").unwrap());
+        assert_eq!(fs::read(&path).unwrap(), b"first");
+        let leftovers = fs::read_dir(dir.path()).unwrap().count();
+        assert_eq!(leftovers, 1, "staging files left behind");
+    }
+
+    /// A first use that won the link, then a confirmed rotation replaced
+    /// that pin before the first use wrote its sidecar: the confirmed pin
+    /// and its sidecar survive, and the first use is a mismatch, not a
+    /// success under a key it was never offered.
+    #[test]
+    fn a_rotation_after_a_first_use_link_keeps_its_pin_and_sidecar() {
+        let _home = temp_home();
+        let host = "test.example";
+        let confirmed = make_key();
+        let unconfirmed = make_key();
+
+        let err = pin_or_load_with(
+            host,
+            &unconfirmed,
+            || {},
+            || {
+                rotate_confirmed(host, &confirmed, &fingerprint(&confirmed)).unwrap();
+            },
+        )
+        .unwrap_err();
+
+        assert!(matches!(err, Error::TrustViolation { .. }), "{err:?}");
+        assert_eq!(load_pinned(host).unwrap().unwrap().key, confirmed);
+        let sidecar: TrustMetadata =
+            serde_json::from_str(&fs::read_to_string(dirs::trust_meta_path(host)).unwrap())
+                .unwrap();
+        assert_eq!(sidecar.fingerprint, fingerprint(&confirmed));
+    }
+
+    fn lock_is_free(host: &str) -> bool {
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(dirs::trust_dir().join(format!("{host}.lock")))
+            .unwrap();
+        // Dropping the probe handle releases the probe's own lock.
+        file.try_lock().is_ok()
+    }
+
+    /// Ruling round 2, item 1: releasing a lock never affects another
+    /// owner's. The lock file is deleted and recreated by another owner
+    /// while the first still holds its handle; when the first releases, the
+    /// new owner's lock survives.
+    // Unix only: on Windows a deleted, still-open file stays delete-pending,
+    // so its name cannot be recreated until the first handle closes.
+    #[cfg(unix)]
+    #[test]
+    fn releasing_a_lock_never_releases_another_owners_lock() {
+        let _home = temp_home();
+        let host = "test.example";
+        let first = RotationLock::acquire(host).unwrap();
+        fs::remove_file(dirs::trust_dir().join(format!("{host}.lock"))).unwrap();
+        let second = RotationLock::acquire(host).unwrap();
+        drop(first);
+        assert!(
+            !lock_is_free(host),
+            "releasing the first lock released the second owner's"
+        );
+        assert!(
+            dirs::trust_dir().join(format!("{host}.lock")).exists(),
+            "the release deleted the second owner's lock file"
+        );
+        drop(second);
+        assert!(lock_is_free(host));
+    }
+
+    /// The lock is exclusive while held and free again once released, with
+    /// no file to clean up (the OS lock dies with its handle or process).
+    #[test]
+    fn the_lock_is_exclusive_and_released_with_its_handle() {
+        let _home = temp_home();
+        let host = "test.example";
+        let held = RotationLock::acquire(host).unwrap();
+        assert!(!lock_is_free(host));
+        drop(held);
+        assert!(lock_is_free(host));
+        let _again = RotationLock::acquire(host).unwrap();
+    }
+
+    /// A handle whose file was unlinked between its open and its lock does
+    /// not count as holding the lock.
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_on_an_unlinked_file_is_not_a_lock() {
+        let _home = temp_home();
+        let host = "test.example";
+        drop(RotationLock::acquire(host).unwrap());
+        let path = dirs::trust_dir().join(format!("{host}.lock"));
+        let stale = fs::File::open(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert!(!still_named_by(&stale, &path));
+        fs::write(&path, b"").unwrap();
+        assert!(!still_named_by(&stale, &path));
+        let fresh = fs::File::open(&path).unwrap();
+        assert!(still_named_by(&fresh, &path));
+    }
+
+    /// The trust directory and the lock file are private to the user, so no
+    /// other user can open the lock file to hold it.
+    #[cfg(unix)]
+    #[test]
+    fn the_trust_dir_and_lock_file_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let _home = temp_home();
+        let host = "test.example";
+        let _held = RotationLock::acquire(host).unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dirs::trust_dir()), 0o700);
+        assert_eq!(mode(&dirs::trust_dir().join(format!("{host}.lock"))), 0o600);
+    }
+
+    /// `acquire` itself re-checks the inode: the lock file is unlinked and
+    /// recreated between its open and its lock, and the guard it returns
+    /// holds the file the path names now, which a probe cannot lock.
+    #[cfg(unix)]
+    #[test]
+    fn acquire_retakes_a_lock_whose_file_was_replaced_before_locking() {
+        use std::os::unix::fs::MetadataExt;
+        let _home = temp_home();
+        let host = "test.example";
+        let guard = RotationLock::acquire_with(host, |path| {
+            fs::remove_file(path).unwrap();
+            fs::write(path, b"").unwrap();
+        })
+        .unwrap();
+        let path = dirs::trust_dir().join(format!("{host}.lock"));
+        assert_eq!(
+            guard._file.metadata().unwrap().ino(),
+            fs::metadata(&path).unwrap().ino(),
+            "the guard holds the replaced file, not the one the path names"
+        );
+        assert!(!lock_is_free(host));
+        drop(guard);
+        assert!(lock_is_free(host));
     }
 }

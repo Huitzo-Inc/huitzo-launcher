@@ -29,8 +29,8 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     // Opt out of local-CLI detection (#53): delegate to the managed venv
-    // unconditionally. Consumed here — like `--launcher-trust-rotate` — so it
-    // never reaches the Python CLI on exec.
+    // unconditionally. Consumed here so it never reaches the Python CLI on
+    // exec.
     let use_installed = args.iter().any(|a| a == local_cli::USE_INSTALLED_FLAG);
     let args: Vec<String> = args
         .into_iter()
@@ -105,18 +105,129 @@ fn main() {
         return;
     }
 
-    // Emergency TOFU rotation: operator opts in to overwrite a pinned key
-    // after a deployment-root rotation that did not go through the routine
-    // overlap-window mechanism in `keys` (#26) — or went through it and
-    // expired unused. The flag is consumed here so it never reaches the
-    // Python CLI on exec.
-    let force_trust_rotate = args.iter().any(|a| a == "--launcher-trust-rotate");
-    let args: Vec<String> = args
-        .into_iter()
-        .filter(|a| a != "--launcher-trust-rotate")
-        .collect();
+    // Confirmed trust-key rotation (huitzo#2369). Standalone, like
+    // `--launcher-update`: it runs before the capability refresh, so it works
+    // from the state where a trust mismatch stops every other command, and it
+    // never execs the CLI. The pin moves only to a key the user's
+    // `--fingerprint` (from the deployment's advisory) names.
+    if args.iter().any(|a| a == TRUST_ROTATE_FLAG) {
+        launcher_trust_rotate(&args);
+    }
 
-    run_with(args, force_trust_rotate, use_installed);
+    run_with(args, use_installed);
+}
+
+const TRUST_ROTATE_FLAG: &str = "--launcher-trust-rotate";
+const FINGERPRINT_FLAG: &str = "--fingerprint";
+
+/// The value of `--fingerprint <v>` / `--fingerprint=<v>`, if one was given.
+/// A following argument that is itself a flag is not a value.
+fn fingerprint_arg(args: &[String]) -> Option<String> {
+    let prefix = format!("{FINGERPRINT_FLAG}=");
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == FINGERPRINT_FLAG {
+            return iter.next().filter(|v| !v.starts_with("--")).cloned();
+        }
+        if let Some(value) = arg.strip_prefix(&prefix) {
+            return Some(value.to_string());
+        }
+    }
+    None
+}
+
+/// The deployment `--launcher-trust-rotate` acts on: the one a pending
+/// capability refresh names (the state a trust mismatch blocks), else the
+/// base URL of the active deployment as last verified under its pin
+/// (`keys::recorded_deployment_url`, path prefix included). Nothing is
+/// rebuilt from a bare host.
+fn rotation_target() -> Result<String, Error> {
+    if let Ok(marked) = std::fs::read_to_string(dirs::capability_refresh_marker()) {
+        let marked = marked.trim();
+        if !marked.is_empty() {
+            return Ok(marked.to_string());
+        }
+    }
+    keys::recorded_deployment_url().ok_or_else(|| {
+        Error::TrustRotate(
+            "no deployment URL is recorded; run `huitzo login` (or \
+                 `huitzo config set api_url <url>`) and then this command again"
+                .to_string(),
+        )
+    })
+}
+
+/// `huitzo --launcher-trust-rotate --fingerprint <value>`. Never returns.
+fn launcher_trust_rotate(args: &[String]) -> ! {
+    let result = fingerprint_arg(args)
+        .ok_or(Error::FingerprintRequired)
+        .and_then(|expected| {
+            if expected.trim().is_empty() {
+                return Err(Error::FingerprintRequired);
+            }
+            let api_url = rotation_target()?;
+            let host = keys::canonical_host(&api_url)?;
+            let outcome = capabilities::rotate_trust(&api_url, &host, &expected)?;
+            Ok((host, outcome))
+        });
+    let (host, outcome) = match result {
+        Ok(done) => done,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            std::process::exit(errors::exit_code(&e));
+        }
+    };
+    let pinned = keys::load_pinned(&host)
+        .ok()
+        .flatten()
+        .map(|p| p.metadata.fingerprint)
+        .unwrap_or_default();
+    match outcome {
+        keys::RotateOutcome::AlreadyPinned => {
+            eprintln!(
+                "The launcher's pinned key for {host} is already {pinned}; nothing to rotate."
+            );
+        }
+        keys::RotateOutcome::Rotated { previous } => {
+            eprintln!("Pinned the confirmed key for {host}: {pinned}");
+            if let Some(previous) = previous {
+                eprintln!("  previously pinned: {previous}");
+            }
+            eprintln!(
+                "The CLI keeps its own pin. If it reports a trust mismatch, run\n  \
+                 huitzo ext trust-rotate --fingerprint <the same value>"
+            );
+        }
+    }
+    // Finish the refresh the mismatch blocked, now under the confirmed pin.
+    // A key that changed again since the rotation fetch is a fresh mismatch
+    // and exits 77 here.
+    let _ = refresh_capabilities_if_needed();
+    std::process::exit(0);
+}
+
+/// The CLI's global options that take a separate value (`--output json`).
+const CLI_GLOBAL_VALUE_OPTIONS: [&str; 2] = ["--config", "--output"];
+
+/// Whether `args` run the CLI's own fingerprint-checked rotation,
+/// `huitzo ext trust-rotate`: the first command word is `ext` and the next
+/// argument is `trust-rotate`, with only the CLI's global options before
+/// them. The capability refresh is skipped for it: a pending refresh against
+/// a rotated deployment would otherwise stop the launcher with the very
+/// mismatch this command exists to resolve. Skipping it widens nothing,
+/// since the refresh only stages a bundle under the pin.
+fn is_cli_trust_rotate(args: &[String]) -> bool {
+    let mut i = 0;
+    while let Some(arg) = args.get(i) {
+        if CLI_GLOBAL_VALUE_OPTIONS.contains(&arg.as_str()) {
+            i += 2;
+        } else if arg.starts_with('-') {
+            i += 1;
+        } else {
+            return arg == "ext" && args.get(i + 1).is_some_and(|a| a == "trust-rotate");
+        }
+    }
+    false
 }
 
 /// Continue into the CLI after an explicit `--launcher-bootstrap`.
@@ -125,7 +236,7 @@ fn main() {
 /// managed environment, so the run that follows must not be redirected to a
 /// local checkout (#53).
 fn run(args: Vec<String>) {
-    run_with(args, false, true);
+    run_with(args, true);
 }
 
 /// Refresh the active deployment's capability document and re-stage the
@@ -137,7 +248,7 @@ fn run(args: Vec<String>) {
 /// Returns `true` if the launcher should refuse to continue (trust /
 /// signature failure). Network errors are logged and treated as soft
 /// failures so already-staged bundles keep working offline.
-fn refresh_capabilities_if_needed(force_trust_rotate: bool) -> bool {
+fn refresh_capabilities_if_needed() -> bool {
     let marker = dirs::capability_refresh_marker();
     if !marker.exists() {
         return false;
@@ -161,8 +272,16 @@ fn refresh_capabilities_if_needed(force_trust_rotate: bool) -> bool {
     };
 
     eprintln!("Refreshing capabilities for {host}...");
-    match capabilities::fetch_and_verify(&api_url, &host, force_trust_rotate) {
+    match capabilities::fetch_and_verify(&api_url, &host) {
         Ok((doc, pinned)) => {
+            // The document verified under the pin: this base URL is the
+            // deployment's, path prefix included. Recorded before the bundle
+            // is staged, and in its own file rather than the launcher
+            // manifest (which a local-CLI install never creates), so
+            // `--launcher-trust-rotate` can always find the deployment.
+            if let Err(e) = keys::record_deployment_url(&api_url) {
+                eprintln!("Warning: could not record the deployment URL: {e}");
+            }
             // Verification succeeded; stage the bundle on disk.
             if let Err(e) = bundle::stage_bundle(&host, &doc, &pinned.key) {
                 if matches!(e, Error::BundleVerify { .. }) {
@@ -200,7 +319,7 @@ fn refresh_capabilities_if_needed(force_trust_rotate: bool) -> bool {
     }
 }
 
-fn run_with(args: Vec<String>, force_trust_rotate: bool, use_installed: bool) {
+fn run_with(args: Vec<String>, use_installed: bool) {
     // 0. Local-CLI detection (#53). This runs BEFORE the managed-venv
     //    bootstrap and update check: those exist only to maintain
     //    `~/.huitzo/venv`, and bootstrapping (or updating, or prompting for
@@ -228,7 +347,7 @@ fn run_with(args: Vec<String>, force_trust_rotate: bool, use_installed: bool) {
             source,
             safe_path,
         } => {
-            run_local(&python, source, safe_path, &args, force_trust_rotate);
+            run_local(&python, source, safe_path, &args);
             return;
         }
         Decision::Refuse { checkout, searched } => {
@@ -249,11 +368,9 @@ fn run_with(args: Vec<String>, force_trust_rotate: bool, use_installed: bool) {
     let healthy = manifest.is_some() && venv::is_healthy();
 
     // 3. Bootstrap if unhealthy
-    if !healthy {
-        if let Err(e) = bootstrap() {
-            eprintln!("Error: {e}");
-            std::process::exit(errors::exit_code(&e));
-        }
+    if !healthy && let Err(e) = bootstrap() {
+        eprintln!("Error: {e}");
+        std::process::exit(errors::exit_code(&e));
     }
 
     // 4. Synchronous update check (bounded to 5 s) — must complete before execvp.
@@ -276,87 +393,84 @@ fn run_with(args: Vec<String>, force_trust_rotate: bool, use_installed: bool) {
     update::cleanup_replaced_binary();
 
     // 6. Apply pending update if flagged
-    if let Some(ref m) = manifest {
-        if let Some(ref pending) = m.pending_update {
-            if !update::should_attempt(pending, manifest::now_secs()) {
-                // A failed update must settle instead of re-announcing and
-                // re-downloading itself on every single invocation (M14). The
-                // notice names the failure and the command that retries it.
-                eprintln!("{}", update::deferral_notice(pending));
-            } else {
-                match pending.kind.as_str() {
-                    "launcher" => {
-                        // Self-update the launcher binary from GitHub Releases.
-                        eprintln!("Updating huitzo-launcher to {}...", pending.version);
-                        match update::self_update() {
-                            // Only a binary that was actually written moves
-                            // `launcher_version` (M13) — "Homebrew owns this"
-                            // and "already current" both install nothing.
-                            Ok(update::UpdateOutcome::Updated(version)) => {
-                                update::settle_pending(Some(&version));
-                            }
-                            Ok(
-                                update::UpdateOutcome::AlreadyCurrent
-                                | update::UpdateOutcome::DeferredToHomebrew,
-                            ) => {
-                                update::settle_pending(None);
-                            }
+    if let Some(ref m) = manifest
+        && let Some(ref pending) = m.pending_update
+    {
+        if !update::should_attempt(pending, manifest::now_secs()) {
+            // A failed update must settle instead of re-announcing and
+            // re-downloading itself on every single invocation (M14). The
+            // notice names the failure and the command that retries it.
+            eprintln!("{}", update::deferral_notice(pending));
+        } else {
+            match pending.kind.as_str() {
+                "launcher" => {
+                    // Self-update the launcher binary from GitHub Releases.
+                    eprintln!("Updating huitzo-launcher to {}...", pending.version);
+                    match update::self_update() {
+                        // Only a binary that was actually written moves
+                        // `launcher_version` (M13) — "Homebrew owns this"
+                        // and "already current" both install nothing.
+                        Ok(update::UpdateOutcome::Updated(version)) => {
+                            update::settle_pending(Some(&version));
+                        }
+                        Ok(
+                            update::UpdateOutcome::AlreadyCurrent
+                            | update::UpdateOutcome::DeferredToHomebrew,
+                        ) => {
+                            update::settle_pending(None);
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "Warning: launcher update to {} failed: {e}",
+                                pending.version
+                            );
+                            update::record_failed_attempt(
+                                &pending.kind,
+                                &pending.version,
+                                &e.to_string(),
+                            );
+                        }
+                    }
+                }
+                kind => {
+                    eprintln!("Updating huitzo to {}...", pending.version);
+                    // Every CLI update is a wheel from the release feed. The
+                    // old `"pip"` kind installed from PyPI, which is where the
+                    // 0.2.0 placeholder lived (#B4); a manifest still carrying
+                    // that kind gets the wheel path, not a resurrected fallback
+                    // (D5). `apply_wheel_update` verifies the result before it
+                    // can be reported as applied.
+                    // Pass the Python version so ABI-keyed manifests resolve correctly.
+                    let pv = parse_python_version(&m.python_version);
+                    let installed = match kind {
+                        "wheel" | "pip" => match apply_wheel_update(pv) {
+                            Ok(version) => Some(version),
                             Err(e) => {
-                                eprintln!(
-                                    "Warning: launcher update to {} failed: {e}",
-                                    pending.version
-                                );
+                                eprintln!("Warning: update to {} failed: {e}", pending.version);
                                 update::record_failed_attempt(
                                     &pending.kind,
                                     &pending.version,
                                     &e.to_string(),
                                 );
-                            }
-                        }
-                    }
-                    kind => {
-                        eprintln!("Updating huitzo to {}...", pending.version);
-                        // Every CLI update is a wheel from the release feed. The
-                        // old `"pip"` kind installed from PyPI, which is where the
-                        // 0.2.0 placeholder lived (#B4); a manifest still carrying
-                        // that kind gets the wheel path, not a resurrected fallback
-                        // (D5). `apply_wheel_update` verifies the result before it
-                        // can be reported as applied.
-                        // Pass the Python version so ABI-keyed manifests resolve correctly.
-                        let pv = parse_python_version(&m.python_version);
-                        let installed = match kind {
-                            "wheel" | "pip" => match apply_wheel_update(pv) {
-                                Ok(version) => Some(version),
-                                Err(e) => {
-                                    eprintln!("Warning: update to {} failed: {e}", pending.version);
-                                    update::record_failed_attempt(
-                                        &pending.kind,
-                                        &pending.version,
-                                        &e.to_string(),
-                                    );
-                                    None
-                                }
-                            },
-                            other => {
-                                eprintln!(
-                                    "Warning: ignoring unknown pending update kind '{other}'"
-                                );
-                                // Nothing will ever apply this record, so drop
-                                // it rather than warn about it forever.
-                                update::settle_pending(None);
                                 None
                             }
-                        };
-                        // The version comes from the post-install probe that just
-                        // vouched for this environment, so the manifest records
-                        // what actually runs rather than what pip was asked for.
-                        if let Some(version) = installed {
-                            let mut updated =
-                                manifest::load().unwrap_or_else(|| m.clone_for_update());
-                            updated.pending_update = None;
-                            updated.huitzo_version = version;
-                            let _ = manifest::save(&updated);
+                        },
+                        other => {
+                            eprintln!("Warning: ignoring unknown pending update kind '{other}'");
+                            // Nothing will ever apply this record, so drop
+                            // it rather than warn about it forever.
+                            update::settle_pending(None);
+                            None
                         }
+                    };
+                    // The version comes from the post-install probe that just
+                    // vouched for this environment, so the manifest records
+                    // what actually runs rather than what pip was asked for.
+                    if let Some(version) = installed {
+                        let mut updated = manifest::load().unwrap_or_else(|| m.clone_for_update());
+                        updated.pending_update = None;
+                        updated.huitzo_version = version;
+                        let _ = manifest::save(&updated);
                     }
                 }
             }
@@ -365,8 +479,11 @@ fn run_with(args: Vec<String>, force_trust_rotate: bool, use_installed: bool) {
 
     // 7. Refresh deployment capabilities + bundle if a marker is present
     // (set by `huitzo config set api_url` / `huitzo login` on the Python
-    // side). Trust violations + signature failures exit before exec.
-    let _ = refresh_capabilities_if_needed(force_trust_rotate);
+    // side). Trust violations + signature failures exit before exec, except
+    // for the CLI's own fingerprint-checked rotation.
+    if !is_cli_trust_rotate(&args) {
+        let _ = refresh_capabilities_if_needed();
+    }
 
     // 7.5 Ensure the bundled `uv` build tool is staged (huitzo#965 / task #38). Idempotent
     // (skips when already current — no network), runs on every launch so existing installs
@@ -404,13 +521,7 @@ fn run_with(args: Vec<String>, force_trust_rotate: bool, use_installed: bool) {
 ///     so a managed install must keep it current; a developer who has never
 ///     run the managed launcher gets no surprise 15 MB download on their
 ///     first `huitzo` from a checkout (their own `uv` is on PATH).
-fn run_local(
-    python: &std::path::Path,
-    source: LocalSource,
-    safe_path: bool,
-    args: &[String],
-    rotate: bool,
-) {
+fn run_local(python: &std::path::Path, source: LocalSource, safe_path: bool, args: &[String]) {
     // Exactly one line, on stderr, naming the interpreter that will run. The
     // bug in #53 was that divergence was invisible; this path must be visible
     // whenever it diverges — and silent when it does not.
@@ -432,12 +543,14 @@ fn run_local(
         );
     }
 
-    let _ = refresh_capabilities_if_needed(rotate);
+    if !is_cli_trust_rotate(args) {
+        let _ = refresh_capabilities_if_needed();
+    }
 
-    if dirs::huitzo_home().exists() {
-        if let Err(e) = uv::ensure_uv() {
-            eprintln!("Warning: uv setup failed (non-fatal): {e}");
-        }
+    if dirs::huitzo_home().exists()
+        && let Err(e) = uv::ensure_uv()
+    {
+        eprintln!("Warning: uv setup failed (non-fatal): {e}");
     }
 
     if let Err(e) = exec::exec_into_python(python, args, safe_path) {
@@ -853,10 +966,10 @@ fn print_detect_human(report: &prober::CapabilityReport) {
         };
         let req = if tool.required { " (required)" } else { "" };
         println!("  {mark} {}{req}{version}", tool.display_name);
-        if !tool.present {
-            if let Some(hint) = &tool.install_hint {
-                println!("        install: {hint}");
-            }
+        if !tool.present
+            && let Some(hint) = &tool.install_hint
+        {
+            println!("        install: {hint}");
         }
     }
     println!();
@@ -893,6 +1006,81 @@ impl Manifest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn argv(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn fingerprint_arg_reads_both_spellings_and_never_a_flag() {
+        assert_eq!(
+            fingerprint_arg(&argv(&[
+                "--launcher-trust-rotate",
+                "--fingerprint",
+                "sha256:ab"
+            ])),
+            Some("sha256:ab".to_string())
+        );
+        assert_eq!(
+            fingerprint_arg(&argv(&[
+                "--fingerprint=SHA256:x",
+                "--launcher-trust-rotate"
+            ])),
+            Some("SHA256:x".to_string())
+        );
+        assert_eq!(fingerprint_arg(&argv(&["--launcher-trust-rotate"])), None);
+        assert_eq!(
+            fingerprint_arg(&argv(&["--launcher-trust-rotate", "--fingerprint"])),
+            None
+        );
+        assert_eq!(
+            fingerprint_arg(&argv(&["--fingerprint", "--launcher-trust-rotate"])),
+            None
+        );
+    }
+
+    #[test]
+    fn only_the_cli_rotate_subcommand_skips_the_refresh() {
+        assert!(is_cli_trust_rotate(&argv(&["ext", "trust-rotate"])));
+        assert!(is_cli_trust_rotate(&argv(&[
+            "--output",
+            "json",
+            "ext",
+            "trust-rotate",
+            "--fingerprint",
+            "x"
+        ])));
+        assert!(is_cli_trust_rotate(&argv(&[
+            "--config",
+            "ext",
+            "ext",
+            "trust-rotate"
+        ])));
+        assert!(!is_cli_trust_rotate(&argv(&["ext", "list"])));
+        assert!(!is_cli_trust_rotate(&argv(&[
+            "secrets",
+            "set",
+            "NAME",
+            "ext",
+            "trust-rotate"
+        ])));
+        assert!(!is_cli_trust_rotate(&argv(&[
+            "pack",
+            "run",
+            "p",
+            "--",
+            "ext",
+            "trust-rotate"
+        ])));
+        assert!(!is_cli_trust_rotate(&argv(&["ext"])));
+        assert!(!is_cli_trust_rotate(&argv(&[])));
+        assert!(!is_cli_trust_rotate(&argv(&["trust-rotate", "ext"])));
+        assert!(!is_cli_trust_rotate(&argv(&[
+            "pack",
+            "run",
+            "trust-rotate"
+        ])));
+    }
 
     fn wheel(platform_key: &str, filename: &str) -> download::WheelInfo {
         download::WheelInfo {
