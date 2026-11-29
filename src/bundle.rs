@@ -384,7 +384,6 @@ fn verify_raw_signature(
 
 /// Compute the SHA-256 hex digest of `bytes`. Exposed for tests + callers
 /// that want to compare against capability hashes directly.
-#[allow(dead_code)]
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);

@@ -18,6 +18,7 @@ use huitzo_launcher::capabilities::{CapabilityDoc, SdkInfo, canonical_signed_mes
 
 /// HUITZO_HOME / env mutations are process-global; serialize them so
 /// parallel tests don't stomp on each other's tempdirs.
+#[allow(dead_code)]
 pub static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 #[allow(dead_code)] // used across multiple test files; rustc lints per-binary
@@ -27,6 +28,7 @@ pub struct TempHome {
 }
 
 impl TempHome {
+    #[allow(dead_code)]
     pub fn new() -> Self {
         let guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
@@ -85,37 +87,41 @@ pub fn sample_capability(deployment: &str, bundle_url: &str, bundle_bytes: &[u8]
         issued_at: "2026-05-23T20:00:00Z".to_string(),
         public_key: String::new(),
         doc_signature: String::new(),
-        trust_advisory_url: None,
-        next_public_key: None,
-        next_key_not_after: None,
-        next_key_attestation: None,
     }
 }
 
-/// Attach an overlap-window rotation offer to `doc`, attested by `attestor`.
-///
-/// `attestor` is the key that *signs* the attestation — pass the legitimate
-/// current root to build a valid offer, or any other key to build a forged
-/// one.
+/// `doc` as served JSON, plus the overlap-window offer a 0.3.x launcher
+/// honoured: `successor` as `next_public_key`, attested by `attestor` over
+/// the exact framed `huitzo-key-rotation:v1` message 0.3.x verified, and a
+/// served `trust_advisory_url`. With `attestor` = the pinned key's private
+/// half, this is the huitzo#2369 attack: a holder of the stolen key naming a
+/// successor of their own.
 #[allow(dead_code)]
-pub fn attest_rotation(
-    doc: &mut CapabilityDoc,
+pub fn with_legacy_overlap(
+    doc: &CapabilityDoc,
     host: &str,
-    current: &SigningKey,
     attestor: &SigningKey,
-    next: &SigningKey,
+    successor: &SigningKey,
     not_after: &str,
-) {
-    let message = huitzo_launcher::keys::canonical_rotation_message(
-        host,
-        &huitzo_launcher::keys::encode_key(&current.verifying_key()),
-        &huitzo_launcher::keys::encode_key(&next.verifying_key()),
-        not_after,
-    )
-    .unwrap();
-    doc.next_public_key = Some(BASE64.encode(next.verifying_key().as_bytes()));
-    doc.next_key_not_after = Some(not_after.to_string());
-    doc.next_key_attestation = Some(BASE64.encode(attestor.sign(&message).to_bytes()));
+) -> String {
+    let current = BASE64.encode(attestor.verifying_key().as_bytes());
+    let next = BASE64.encode(successor.verifying_key().as_bytes());
+    let message = format!("huitzo-key-rotation:v1\n{host}\n{current}\n{next}\n{not_after}\n");
+    let mut value = serde_json::to_value(doc).unwrap();
+    let obj = value.as_object_mut().unwrap();
+    obj.insert("next_public_key".into(), next.into());
+    obj.insert("next_key_not_after".into(), not_after.into());
+    obj.insert(
+        "next_key_attestation".into(),
+        BASE64
+            .encode(attestor.sign(message.as_bytes()).to_bytes())
+            .into(),
+    );
+    obj.insert(
+        "trust_advisory_url".into(),
+        "https://attacker.example/verify-the-new-key".into(),
+    );
+    value.to_string()
 }
 
 /// An ISO-8601 UTC timestamp `days` days from now, in the exact

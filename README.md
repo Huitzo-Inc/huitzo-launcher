@@ -116,7 +116,29 @@ huitzo --launcher-detect               # Emit the capability report (JSON)
 huitzo --launcher-detect --human       # Capability report (readable summary)
 huitzo --use-installed <command>       # Force the managed ~/.huitzo/venv, skipping
                                        # local-checkout detection
+huitzo --launcher-trust-rotate --fingerprint <value>
+                                       # Re-pin a deployment's rotated key (below)
 ```
+
+### Deployment key rotation
+
+The launcher pins each deployment's signing key on first contact
+(`~/.huitzo/trust/`). If the deployment later serves a different key, every
+command stops with a trust mismatch until you confirm the new key. Nothing the
+deployment serves can move the pin on its own.
+
+When a deployment announces a rotation:
+
+1. Update the launcher first, if an update is offered: `huitzo --launcher-update`.
+2. Take the new fingerprint **only** from the deployment's advisory email or
+   status page, never from an error screen or a link the deployment serves.
+3. Run `huitzo --launcher-trust-rotate --fingerprint <value>` (or the CLI's
+   `huitzo ext trust-rotate --fingerprint <value>`, which also moves the CLI's
+   own pin).
+
+A missing or non-matching fingerprint is refused and the pin stays as it is.
+Accepted spellings: `sha256:<64 hex>`, the bare 64 hex characters, or the
+display form `SHA256:xxxxxxx:xxxxxxx:xxxxxxx:xxxxxxx:xxxx`, in any case.
 
 ### Running from a source checkout
 

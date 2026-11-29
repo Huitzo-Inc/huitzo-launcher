@@ -14,11 +14,12 @@
 //! here; missing optional fields are tolerated so backend rollouts can
 //! evolve without breaking already-deployed launchers.
 //!
-//! The optional `next_public_key` / `next_key_not_after` /
-//! `next_key_attestation` trio drives overlap-window key rotation (#26).
-//! They are *not* covered by `doc_signature` — `keys::apply_rotation`
-//! checks them against the already-pinned key instead. See the `keys`
-//! module doc comment for the full contract.
+//! A document that no longer verifies under the pinned key stops the
+//! launcher. The pin moves only through [`rotate_trust`], on a fingerprint
+//! the user copied from the deployment's advisory (huitzo#2369). Fields a
+//! 0.3.x deployment may still send (`trust_advisory_url`, the
+//! `next_public_key` overlap trio) are ignored: nothing the deployment
+//! serves is shown as a place to verify a key, or trusted to move the pin.
 
 use std::io::Read;
 use std::time::Duration;
@@ -51,22 +52,6 @@ pub struct CapabilityDoc {
     /// Ed25519 signature over the canonical "bundle_sha256 || version || issued_at" string.
     /// Base64-encoded raw 64 bytes.
     pub doc_signature: String,
-    /// Optional advisory URL surfaced when the operator hits a key
-    /// rotation. Free-form, populated by the deployment admin.
-    #[serde(default)]
-    pub trust_advisory_url: Option<String>,
-    /// Overlap-window rotation: base64 raw 32-byte Ed25519 public key the
-    /// deployment is rotating to. Supplied together with the two fields
-    /// below, or not at all.
-    #[serde(default)]
-    pub next_public_key: Option<String>,
-    /// Overlap-window rotation: `YYYY-MM-DDTHH:MM:SSZ` end of the window.
-    #[serde(default)]
-    pub next_key_not_after: Option<String>,
-    /// Overlap-window rotation: base64 raw 64-byte Ed25519 signature by the
-    /// *current* root key over `keys::canonical_rotation_message`.
-    #[serde(default)]
-    pub next_key_attestation: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -97,12 +82,21 @@ pub struct ExtensionInfo {
 /// verification operates on the exact bytes received, not on a re-serialized
 /// struct that may differ in whitespace / key order).
 pub fn fetch(api_url: &str) -> Result<(CapabilityDoc, Vec<u8>), Error> {
+    fetch_with(api_url, true)
+}
+
+/// [`fetch`], optionally refusing redirects. With `follow_redirects` off any
+/// non-2xx answer (a `3xx` included) is an error, so the request can never
+/// be moved off the URL the caller checked.
+fn fetch_with(api_url: &str, follow_redirects: bool) -> Result<(CapabilityDoc, Vec<u8>), Error> {
     let url = format!("{}{}", api_url.trim_end_matches('/'), CAPABILITIES_PATH);
 
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(FETCH_TIMEOUT_SECS)))
-        .build()
-        .into();
+    let mut config =
+        ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(FETCH_TIMEOUT_SECS)));
+    if !follow_redirects {
+        config = config.max_redirects(0);
+    }
+    let agent: ureq::Agent = config.build().into();
 
     let mut response = agent
         .get(&url)
@@ -113,6 +107,12 @@ pub fn fetch(api_url: &str) -> Result<(CapabilityDoc, Vec<u8>), Error> {
         .header("Accept", "application/json")
         .call()
         .map_err(|e| Error::Network(format!("Failed to fetch {url}: {e}")))?;
+    if !follow_redirects && !response.status().is_success() {
+        return Err(Error::Network(format!(
+            "{url} answered HTTP {}; a key-rotation fetch follows no redirects",
+            response.status().as_u16()
+        )));
+    }
 
     let mut buf = Vec::new();
     response
@@ -165,98 +165,82 @@ pub fn verify(doc: &CapabilityDoc, key: &VerifyingKey) -> Result<(), Error> {
     })
 }
 
-/// Decode the overlap-window rotation fields, if the document carries them.
-///
-/// Returns `Ok(None)` when the trio is absent (the common case, and every
-/// document from a backend that predates #26). Returns `Err(reason)` when
-/// the fields are present but unusable; the caller warns and carries on
-/// without an offer, which is the fail-closed direction.
-///
-/// Nothing decoded here is trusted — `keys::apply_rotation` checks the
-/// attestation against the already-pinned key.
-pub fn parse_rotation_offer(doc: &CapabilityDoc) -> Result<Option<keys::RotationOffer>, String> {
-    // Treat empty / whitespace-only strings as absent so a backend that
-    // emits "" for "no rotation" doesn't trip the all-or-nothing check.
-    let present = |field: &Option<String>| -> Option<String> {
-        field
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-    };
-    let next_public_key = present(&doc.next_public_key);
-    let not_after = present(&doc.next_key_not_after);
-    let attestation = present(&doc.next_key_attestation);
-
-    let (next_public_key, not_after, attestation) = match (next_public_key, not_after, attestation)
-    {
-        (None, None, None) => return Ok(None),
-        (Some(k), Some(d), Some(a)) => (k, d, a),
-        _ => {
-            return Err(
-                "next_public_key, next_key_not_after and next_key_attestation must be \
-                     supplied together"
-                    .to_string(),
-            );
-        }
-    };
-
-    let next_key = keys::decode_pubkey(&next_public_key)
-        .map_err(|e| format!("next_public_key is unusable: {e}"))?;
-
-    let sig_bytes = BASE64
-        .decode(&attestation)
-        .map_err(|e| format!("next_key_attestation is not valid base64: {e}"))?;
-    let sig_bytes: [u8; 64] = sig_bytes
-        .try_into()
-        .map_err(|v: Vec<u8>| format!("next_key_attestation must be 64 bytes, got {}", v.len()))?;
-
-    Ok(Some(keys::RotationOffer {
-        next_key,
-        not_after,
-        attestation: Signature::from_bytes(&sig_bytes),
-    }))
-}
-
 /// Fetch + TOFU-pin + verify in one step.
 ///
 /// `host` is the canonical deployment host (see `keys::canonical_host`).
-/// `force_rotate` is passed through to `keys::pin_or_load` and should
-/// only be true when the operator has confirmed an emergency rotation
-/// via `--launcher-trust-rotate`.
-///
-/// The three phases are ordered deliberately:
-///
-/// 1. Pick a verification key from trust state already on disk. Nothing in
-///    the document influences this beyond naming which already-accepted
-///    key it claims to be signed by.
-/// 2. Verify the document under that key.
-/// 3. Only then let the (now authenticated) document move trust state —
-///    promote an attested next key, or open an overlap window.
+/// The verification key comes from trust state already on disk (or a TOFU
+/// first contact); nothing in the document can move an existing pin.
 pub fn fetch_and_verify(
     api_url: &str,
     host: &str,
-    force_rotate: bool,
 ) -> Result<(CapabilityDoc, keys::PinnedKey), Error> {
     let (doc, _raw) = fetch(api_url)?;
     let advertised = keys::decode_pubkey(&doc.public_key)?;
-    let pinned = keys::pin_or_load(host, &advertised, force_rotate)?;
+    let pinned = keys::pin_or_load(host, &advertised)?;
     verify(&doc, &pinned.key)?;
-
-    let offer = match parse_rotation_offer(&doc) {
-        Ok(offer) => offer,
-        Err(reason) => {
-            eprintln!("Warning: ignoring advertised key rotation for {host}: {reason}");
-            None
-        }
-    };
-    let pinned = keys::apply_rotation(
-        host,
-        pinned,
-        offer.as_ref(),
-        doc.trust_advisory_url.as_deref(),
-    )?;
     Ok((doc, pinned))
+}
+
+/// Whether a key may be fetched for a rotation over `api_url`: https, or
+/// plain http only to a loopback address (local development). The same rule
+/// as the CLI's `huitzo ext trust-rotate`.
+pub fn is_secure_api_url(api_url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(api_url) else {
+        return false;
+    };
+    match parsed.scheme() {
+        "https" => true,
+        "http" => match parsed.host() {
+            Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+/// Fetch the key `api_url` serves, without trusting it.
+///
+/// The URL must pass [`is_secure_api_url`], and no redirect is followed, so
+/// the https rule holds for the request actually made. The document must
+/// verify under the key it advertises, which proves the server holds that
+/// key's private half. Whether it is the *right* key is the caller's
+/// out-of-band fingerprint check. Nothing is pinned here.
+pub fn fetch_rotation_candidate(api_url: &str) -> Result<VerifyingKey, Error> {
+    if !is_secure_api_url(api_url) {
+        return Err(Error::TrustRotate(format!(
+            "refusing to fetch a key over {api_url}: use an https:// deployment URL \
+             (plain http only to a loopback address such as localhost)"
+        )));
+    }
+    let (doc, _raw) = fetch_with(api_url, false)?;
+    let unusable = |detail: &str| {
+        Error::TrustRotate(format!(
+            "the deployment's capability document {detail}; the pin is unchanged"
+        ))
+    };
+    let advertised = keys::decode_pubkey(&doc.public_key)
+        .map_err(|_| unusable("advertises no valid Ed25519 key"))?;
+    verify(&doc, &advertised).map_err(|_| unusable("is not signed by the key it advertises"))?;
+    Ok(advertised)
+}
+
+/// `--launcher-trust-rotate --fingerprint <expected>` against `api_url`.
+///
+/// Refuses before any network call when `expected` is empty, and leaves the
+/// pin untouched unless `expected` names the key the deployment serves
+/// (`keys::rotate_confirmed`).
+pub fn rotate_trust(
+    api_url: &str,
+    host: &str,
+    expected: &str,
+) -> Result<keys::RotateOutcome, Error> {
+    if expected.trim().is_empty() {
+        return Err(Error::FingerprintRequired);
+    }
+    let advertised = fetch_rotation_candidate(api_url)?;
+    keys::rotate_confirmed(host, &advertised, expected)
 }
 
 #[cfg(test)]
@@ -284,10 +268,6 @@ mod tests {
             issued_at: "2026-05-23T20:00:00Z".to_string(),
             public_key: String::new(),
             doc_signature: String::new(),
-            trust_advisory_url: None,
-            next_public_key: None,
-            next_key_not_after: None,
-            next_key_attestation: None,
         }
     }
 
@@ -350,5 +330,34 @@ mod tests {
             Error::BundleVerify { reason } => assert!(reason.contains("64 bytes")),
             _ => panic!("expected BundleVerify"),
         }
+    }
+
+    #[test]
+    fn rotation_fetch_requires_https_or_loopback() {
+        for ok in [
+            "https://huitzo.ai",
+            "https://staging.huitzo.ai:8443/x",
+            "http://localhost:8000",
+            "http://127.0.0.1:5000",
+            "http://[::1]:5000",
+        ] {
+            assert!(is_secure_api_url(ok), "{ok}");
+        }
+        for bad in [
+            "http://huitzo.ai",
+            "http://10.0.0.1",
+            "http://localhost.evil.example",
+            "ftp://huitzo.ai",
+            "not a url",
+        ] {
+            assert!(!is_secure_api_url(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn rotation_over_plain_http_is_refused_before_any_fetch() {
+        // Port 9 (discard) is never contacted: the URL is refused first.
+        let err = fetch_rotation_candidate("http://huitzo.example:9").unwrap_err();
+        assert!(matches!(err, Error::TrustRotate(_)), "{err:?}");
     }
 }

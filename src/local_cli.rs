@@ -484,19 +484,18 @@ fn classify_pyproject(text: &str) -> PyprojectKind {
 
         match section.as_str() {
             "project" => {
-                if let Some(value) = key_value(line, "name") {
-                    if normalize_dist(&unquote(value)) == "huitzo_cli" {
-                        return PyprojectKind::IsHuitzoCli;
-                    }
+                if let Some(value) = key_value(line, "name")
+                    && normalize_dist(&unquote(value)) == "huitzo_cli"
+                {
+                    return PyprojectKind::IsHuitzoCli;
                 }
             }
             "tool.uv.sources" => {
-                if let Some((key, value)) = split_key_value(line) {
-                    if normalize_dist(&unquote(key)) == "huitzo_cli"
-                        && (value.contains("workspace") || value.contains("path"))
-                    {
-                        return PyprojectKind::DeclaresHuitzoCliSource;
-                    }
+                if let Some((key, value)) = split_key_value(line)
+                    && normalize_dist(&unquote(key)) == "huitzo_cli"
+                    && (value.contains("workspace") || value.contains("path"))
+                {
+                    return PyprojectKind::DeclaresHuitzoCliSource;
                 }
             }
             "tool.uv.workspace" => {
