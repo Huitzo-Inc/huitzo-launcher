@@ -10,12 +10,10 @@ Description: Checks (and mechanically fixes) the Huitzo legal header on every
     checkout (vendored copy), in CI, and in the nightly IP-compliance sweep.
 
 Implements:
-    - docs/governance/ip-protection.md#legal-header-standard
-    - docs/governance/ip-protection.md#enforcement-pipeline
+    - the legal-header standard (see the repository's legal-header rules)
 
 See Also:
-    - docs/governance/ip-protection.md#nightly-ip-compliance-sweep
-    - .claude/rules/legal-headers.md
+    The repository's legal-header rules.
 
 Usage:
     check_legal_headers.py                    # full-tree check (+ repo checks)
@@ -36,6 +34,7 @@ import argparse
 import datetime
 import fnmatch
 import json
+import os
 import re
 import subprocess
 import sys
@@ -100,6 +99,23 @@ class Finding:
     detail: str
 
 
+# Path representation: every repo-relative path in this script is "UTF-8 text with
+# surrogateescape" (git -z bytes and the UTF-8 config decode the same way, so exclusion
+# and submodule comparisons agree under any locale). _fs() converts one to a path the
+# OS can open, whatever the locale's filesystem codec is.
+def _fs(root: Path, rel: str) -> Path:
+    return root / os.fsdecode(rel.encode("utf-8", errors="surrogateescape"))
+
+
+def _display(path: str) -> str:
+    """A repo path as printable text: UTF-8 where valid, \\xNN escapes elsewhere."""
+    return path.encode("utf-8", errors="surrogateescape").decode("utf-8", errors="backslashreplace")
+
+
+def _report_row(finding: Finding) -> dict[str, str]:
+    return {**asdict(finding), "path": _display(finding.path)}
+
+
 @dataclass
 class Config:
     root: Path
@@ -121,9 +137,9 @@ def load_config(root: Path) -> Config:
         sys.stderr.write(f"error: {cfg_path} not found — every repo needs one (see docs)\n")
         raise SystemExit(2)
     try:
-        raw = json.loads(cfg_path.read_text())
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
         license_id = raw["license-id"]
-    except (json.JSONDecodeError, KeyError) as exc:
+    except (ValueError, KeyError) as exc:  # JSON or UTF-8 decode errors
         sys.stderr.write(f"error: {cfg_path} invalid: {exc!r}\n")
         raise SystemExit(2) from exc
     # Config paths must stay inside the repo — reject absolute or ..-escaping
@@ -146,7 +162,9 @@ def submodule_paths(root: Path) -> set[str]:
     gitmodules = root / ".gitmodules"
     if not gitmodules.is_file():
         return set()
-    return set(re.findall(r"^\s*path\s*=\s*(\S+)", gitmodules.read_text(), re.MULTILINE))
+    return set(
+        re.findall(r"^\s*path\s*=\s*(\S+)", gitmodules.read_text(encoding="utf-8"), re.MULTILINE)
+    )
 
 
 def is_excluded(relpath: str, config: Config, submodules: set[str]) -> bool:
@@ -161,11 +179,14 @@ def is_excluded(relpath: str, config: Config, submodules: set[str]) -> bool:
 
 
 def _git(root: Path, *args: str) -> str:
-    result = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, check=False)
+    result = subprocess.run(["git", *args], cwd=root, capture_output=True, check=False)
     if result.returncode != 0:
-        sys.stderr.write(f"error: git {' '.join(args)} failed: {result.stderr.strip()}\n")
+        detail = result.stderr.decode("utf-8", errors="replace").strip()
+        sys.stderr.write(f"error: git {' '.join(args)} failed: {detail}\n")
         raise SystemExit(2)
-    return result.stdout
+    # Stdout is repo paths: UTF-8 with surrogateescape, the same representation as the
+    # UTF-8 config, so every name round-trips and compares equal under any locale.
+    return result.stdout.decode("utf-8", errors="surrogateescape")
 
 
 def discover(config: Config, diff_base: str | None) -> list[str]:
@@ -173,8 +194,12 @@ def discover(config: Config, diff_base: str | None) -> list[str]:
     if diff_base:
         # Three-dot: diff against the merge-base, so files changed only on the
         # base branch (e.g. an unrebased origin/main) are never false positives.
-        out = _git(config.root, "diff", "--name-only", "--diff-filter=ACMR", f"{diff_base}...HEAD")
-        candidates = [line for line in out.splitlines() if line]
+        # -z: without it git C-quotes non-ASCII names ("caf\303\251.py"), which then
+        # fail the suffix lookup and drop the file from the check unnoticed.
+        out = _git(
+            config.root, "diff", "-z", "--name-only", "--diff-filter=ACMR", f"{diff_base}...HEAD"
+        )
+        candidates = [tok for tok in out.split("\0") if tok]
     else:
         out = _git(config.root, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
         candidates = [tok for tok in out.split("\0") if tok]
@@ -185,18 +210,18 @@ def discover(config: Config, diff_base: str | None) -> list[str]:
             continue
         if is_excluded(rel, config, submodules):
             continue
-        if not (config.root / rel).is_file():
+        if not _fs(config.root, rel).is_file():
             continue  # deleted since the diff base, or a gitlink
         selected.append(rel)
     return selected
 
 
 def _read_lines(path: Path) -> list[str] | None:
-    """First lines of a checkable text file; None if empty, binary, or generated."""
-    try:
-        text = path.read_bytes().decode("utf-8-sig")
-    except UnicodeDecodeError:
-        return None
+    """First lines of a checkable text file; None if empty or generated.
+
+    Raises UnicodeDecodeError for a file that is not UTF-8: check_file reports it.
+    """
+    text = path.read_bytes().decode("utf-8-sig")
     if not text.strip():
         return None
     lines = text.splitlines()
@@ -206,7 +231,15 @@ def _read_lines(path: Path) -> list[str] | None:
 
 
 def check_file(rel: str, config: Config) -> Finding | None:
-    lines = _read_lines(config.root / rel)
+    try:
+        lines = _read_lines(_fs(config.root, rel))
+    except UnicodeDecodeError:
+        return Finding(
+            rel,
+            NON_MECHANICAL,
+            "unreadable-utf8",
+            "not valid UTF-8, so the header cannot be verified: re-encode it or exclude it",
+        )
     if lines is None:
         return None
     head = lines[:HEAD_SCAN_LINES]
@@ -239,7 +272,7 @@ def _insert_index(lines: list[str], ext: str) -> int:
 
 def fix_file(finding: Finding, config: Config) -> bool:
     """Mechanically repair a file in place. Returns True if the file changed."""
-    path = config.root / finding.path
+    path = _fs(config.root, finding.path)
     ext = Path(finding.path).suffix
     prefix, suffix = COMMENT_STYLES[ext]
     year = datetime.date.today().year
@@ -290,9 +323,9 @@ _TOML_LICENSE_FILE_RE = re.compile(r'^license-file\s*=\s*"[^"]+"', re.MULTILINE)
 def _metadata_license(path: Path) -> str | None:
     """The declared license of a pyproject.toml / package.json / Cargo.toml."""
     if path.name == "package.json":
-        value = json.loads(path.read_text()).get("license")
+        value = json.loads(path.read_text(encoding="utf-8")).get("license")
         return value if isinstance(value, str) else None
-    text = path.read_text()
+    text = path.read_text(encoding="utf-8")
     if path.name == "Cargo.toml" and _TOML_LICENSE_FILE_RE.search(text):
         return "SEE-LICENSE-FILE"
     match = _TOML_LICENSE_RE.search(text)
@@ -332,7 +365,7 @@ def repo_checks(config: Config) -> list[Finding]:
         )
     expectations = METADATA_EXPECT.get(config.license_id, {})
     for rel in config.metadata_files:
-        path = config.root / rel
+        path = _fs(config.root, rel)
         if not path.is_file():
             findings.append(
                 Finding(rel, NON_MECHANICAL, "missing-metadata-file", "listed in config, absent")
@@ -355,6 +388,9 @@ def repo_checks(config: Config) -> list[Finding]:
 
 
 def main() -> int:
+    # Findings print a non-ASCII em dash; never let a C/POSIX locale crash that.
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", default=".", help="repo checkout to operate on")
     parser.add_argument("--diff", metavar="BASE", help="only check files changed since BASE")
@@ -381,10 +417,12 @@ def main() -> int:
 
     if args.report_json:
         report = {
-            MECHANICAL: [asdict(f) for f in findings if f.kind == MECHANICAL],
-            NON_MECHANICAL: [asdict(f) for f in findings if f.kind == NON_MECHANICAL],
+            MECHANICAL: [_report_row(f) for f in findings if f.kind == MECHANICAL],
+            NON_MECHANICAL: [_report_row(f) for f in findings if f.kind == NON_MECHANICAL],
         }
-        Path(args.report_json).write_text(json.dumps(report, indent=2) + "\n")
+        Path(args.report_json).write_text(
+            json.dumps(report, indent=2) + "\n", encoding="utf-8", newline="\n"
+        )
 
     scope = f"--diff {args.diff}" if args.diff else "full tree"
     print(f"legal-headers: {len(files)} file(s) checked ({scope}), license {config.license_id}")
@@ -393,7 +431,7 @@ def main() -> int:
     if findings:
         print(f"legal-headers: {len(findings)} finding(s):")
         for f in findings:
-            print(f"  [{f.kind}] {f.path}: {f.problem} — {f.detail}")
+            print(f"  [{f.kind}] {_display(f.path)}: {f.problem} — {f.detail}")
         print("hint: run `python3 scripts/check_legal_headers.py --fix` for mechanical findings")
         return 1
     print("legal-headers: OK")
