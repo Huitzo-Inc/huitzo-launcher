@@ -121,7 +121,7 @@ def load_config(root: Path) -> Config:
         sys.stderr.write(f"error: {cfg_path} not found — every repo needs one (see docs)\n")
         raise SystemExit(2)
     try:
-        raw = json.loads(cfg_path.read_text())
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
         license_id = raw["license-id"]
     except (json.JSONDecodeError, KeyError) as exc:
         sys.stderr.write(f"error: {cfg_path} invalid: {exc!r}\n")
@@ -146,7 +146,9 @@ def submodule_paths(root: Path) -> set[str]:
     gitmodules = root / ".gitmodules"
     if not gitmodules.is_file():
         return set()
-    return set(re.findall(r"^\s*path\s*=\s*(\S+)", gitmodules.read_text(), re.MULTILINE))
+    return set(
+        re.findall(r"^\s*path\s*=\s*(\S+)", gitmodules.read_text(encoding="utf-8"), re.MULTILINE)
+    )
 
 
 def is_excluded(relpath: str, config: Config, submodules: set[str]) -> bool:
@@ -161,7 +163,15 @@ def is_excluded(relpath: str, config: Config, submodules: set[str]) -> bool:
 
 
 def _git(root: Path, *args: str) -> str:
-    result = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, check=False)
+    result = subprocess.run(
+        ["git", *args],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+        encoding="utf-8",
+        errors="replace",
+    )
     if result.returncode != 0:
         sys.stderr.write(f"error: git {' '.join(args)} failed: {result.stderr.strip()}\n")
         raise SystemExit(2)
@@ -290,9 +300,9 @@ _TOML_LICENSE_FILE_RE = re.compile(r'^license-file\s*=\s*"[^"]+"', re.MULTILINE)
 def _metadata_license(path: Path) -> str | None:
     """The declared license of a pyproject.toml / package.json / Cargo.toml."""
     if path.name == "package.json":
-        value = json.loads(path.read_text()).get("license")
+        value = json.loads(path.read_text(encoding="utf-8")).get("license")
         return value if isinstance(value, str) else None
-    text = path.read_text()
+    text = path.read_text(encoding="utf-8")
     if path.name == "Cargo.toml" and _TOML_LICENSE_FILE_RE.search(text):
         return "SEE-LICENSE-FILE"
     match = _TOML_LICENSE_RE.search(text)
@@ -355,6 +365,9 @@ def repo_checks(config: Config) -> list[Finding]:
 
 
 def main() -> int:
+    # Findings print a non-ASCII em dash; never let a C/POSIX locale crash that.
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", default=".", help="repo checkout to operate on")
     parser.add_argument("--diff", metavar="BASE", help="only check files changed since BASE")
@@ -384,7 +397,7 @@ def main() -> int:
             MECHANICAL: [asdict(f) for f in findings if f.kind == MECHANICAL],
             NON_MECHANICAL: [asdict(f) for f in findings if f.kind == NON_MECHANICAL],
         }
-        Path(args.report_json).write_text(json.dumps(report, indent=2) + "\n")
+        Path(args.report_json).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
     scope = f"--diff {args.diff}" if args.diff else "full tree"
     print(f"legal-headers: {len(files)} file(s) checked ({scope}), license {config.license_id}")
