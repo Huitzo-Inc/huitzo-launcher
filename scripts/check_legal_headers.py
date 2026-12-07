@@ -14,8 +14,7 @@ Implements:
     - docs/governance/ip-protection.md#enforcement-pipeline
 
 See Also:
-    - docs/governance/ip-protection.md#nightly-ip-compliance-sweep
-    - .claude/rules/legal-headers.md
+    The repository's legal-header rules.
 
 Usage:
     check_legal_headers.py                    # full-tree check (+ repo checks)
