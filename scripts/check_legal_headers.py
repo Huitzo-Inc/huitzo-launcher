@@ -179,8 +179,12 @@ def discover(config: Config, diff_base: str | None) -> list[str]:
     if diff_base:
         # Three-dot: diff against the merge-base, so files changed only on the
         # base branch (e.g. an unrebased origin/main) are never false positives.
-        out = _git(config.root, "diff", "--name-only", "--diff-filter=ACMR", f"{diff_base}...HEAD")
-        candidates = [line for line in out.splitlines() if line]
+        # -z: without it git C-quotes non-ASCII names ("caf\303\251.py"), which then
+        # fail the suffix lookup and drop the file from the check unnoticed.
+        out = _git(
+            config.root, "diff", "-z", "--name-only", "--diff-filter=ACMR", f"{diff_base}...HEAD"
+        )
+        candidates = [tok for tok in out.split("\0") if tok]
     else:
         out = _git(config.root, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
         candidates = [tok for tok in out.split("\0") if tok]
