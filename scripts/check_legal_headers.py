@@ -10,8 +10,7 @@ Description: Checks (and mechanically fixes) the Huitzo legal header on every
     checkout (vendored copy), in CI, and in the nightly IP-compliance sweep.
 
 Implements:
-    - docs/governance/ip-protection.md#legal-header-standard
-    - docs/governance/ip-protection.md#enforcement-pipeline
+    - the legal-header standard (see the repository's legal-header rules)
 
 See Also:
     The repository's legal-header rules.
