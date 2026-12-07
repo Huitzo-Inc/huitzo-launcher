@@ -101,9 +101,17 @@ class Finding:
     detail: str
 
 
+# Path representation: every repo-relative path in this script is "UTF-8 text with
+# surrogateescape" (git -z bytes and the UTF-8 config decode the same way, so exclusion
+# and submodule comparisons agree under any locale). _fs() converts one to a path the
+# OS can open, whatever the locale's filesystem codec is.
+def _fs(root: Path, rel: str) -> Path:
+    return root / os.fsdecode(rel.encode("utf-8", errors="surrogateescape"))
+
+
 def _display(path: str) -> str:
-    """A repo path as real UTF-8 text for reports (file I/O keeps the fsdecoded form)."""
-    return os.fsencode(path).decode("utf-8", errors="replace")
+    """A repo path as printable text: UTF-8 where valid, \\xNN escapes elsewhere."""
+    return path.encode("utf-8", errors="surrogateescape").decode("utf-8", errors="backslashreplace")
 
 
 def _report_row(finding: Finding) -> dict[str, str]:
@@ -178,9 +186,9 @@ def _git(root: Path, *args: str) -> str:
         detail = result.stderr.decode("utf-8", errors="replace").strip()
         sys.stderr.write(f"error: git {' '.join(args)} failed: {detail}\n")
         raise SystemExit(2)
-    # Stdout is repo paths: decode with the filesystem codec (surrogateescape) so every
-    # name round-trips through Path under any locale. "replace" would silently skip files.
-    return os.fsdecode(result.stdout)
+    # Stdout is repo paths: UTF-8 with surrogateescape, the same representation as the
+    # UTF-8 config, so every name round-trips and compares equal under any locale.
+    return result.stdout.decode("utf-8", errors="surrogateescape")
 
 
 def discover(config: Config, diff_base: str | None) -> list[str]:
@@ -204,18 +212,18 @@ def discover(config: Config, diff_base: str | None) -> list[str]:
             continue
         if is_excluded(rel, config, submodules):
             continue
-        if not (config.root / rel).is_file():
+        if not _fs(config.root, rel).is_file():
             continue  # deleted since the diff base, or a gitlink
         selected.append(rel)
     return selected
 
 
 def _read_lines(path: Path) -> list[str] | None:
-    """First lines of a checkable text file; None if empty, binary, or generated."""
-    try:
-        text = path.read_bytes().decode("utf-8-sig")
-    except UnicodeDecodeError:
-        return None
+    """First lines of a checkable text file; None if empty or generated.
+
+    Raises UnicodeDecodeError for a file that is not UTF-8: check_file reports it.
+    """
+    text = path.read_bytes().decode("utf-8-sig")
     if not text.strip():
         return None
     lines = text.splitlines()
@@ -225,7 +233,15 @@ def _read_lines(path: Path) -> list[str] | None:
 
 
 def check_file(rel: str, config: Config) -> Finding | None:
-    lines = _read_lines(config.root / rel)
+    try:
+        lines = _read_lines(_fs(config.root, rel))
+    except UnicodeDecodeError:
+        return Finding(
+            rel,
+            NON_MECHANICAL,
+            "unreadable-utf8",
+            "not valid UTF-8, so the header cannot be verified: re-encode it or exclude it",
+        )
     if lines is None:
         return None
     head = lines[:HEAD_SCAN_LINES]
@@ -258,7 +274,7 @@ def _insert_index(lines: list[str], ext: str) -> int:
 
 def fix_file(finding: Finding, config: Config) -> bool:
     """Mechanically repair a file in place. Returns True if the file changed."""
-    path = config.root / finding.path
+    path = _fs(config.root, finding.path)
     ext = Path(finding.path).suffix
     prefix, suffix = COMMENT_STYLES[ext]
     year = datetime.date.today().year
@@ -351,7 +367,7 @@ def repo_checks(config: Config) -> list[Finding]:
         )
     expectations = METADATA_EXPECT.get(config.license_id, {})
     for rel in config.metadata_files:
-        path = config.root / rel
+        path = _fs(config.root, rel)
         if not path.is_file():
             findings.append(
                 Finding(rel, NON_MECHANICAL, "missing-metadata-file", "listed in config, absent")
@@ -406,7 +422,9 @@ def main() -> int:
             MECHANICAL: [_report_row(f) for f in findings if f.kind == MECHANICAL],
             NON_MECHANICAL: [_report_row(f) for f in findings if f.kind == NON_MECHANICAL],
         }
-        Path(args.report_json).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        Path(args.report_json).write_text(
+            json.dumps(report, indent=2) + "\n", encoding="utf-8", newline="\n"
+        )
 
     scope = f"--diff {args.diff}" if args.diff else "full tree"
     print(f"legal-headers: {len(files)} file(s) checked ({scope}), license {config.license_id}")
