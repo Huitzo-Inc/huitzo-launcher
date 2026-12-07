@@ -36,6 +36,7 @@ import argparse
 import datetime
 import fnmatch
 import json
+import os
 import re
 import subprocess
 import sys
@@ -163,19 +164,14 @@ def is_excluded(relpath: str, config: Config, submodules: set[str]) -> bool:
 
 
 def _git(root: Path, *args: str) -> str:
-    result = subprocess.run(
-        ["git", *args],
-        cwd=root,
-        capture_output=True,
-        text=True,
-        check=False,
-        encoding="utf-8",
-        errors="replace",
-    )
+    result = subprocess.run(["git", *args], cwd=root, capture_output=True, check=False)
     if result.returncode != 0:
-        sys.stderr.write(f"error: git {' '.join(args)} failed: {result.stderr.strip()}\n")
+        detail = result.stderr.decode("utf-8", errors="replace").strip()
+        sys.stderr.write(f"error: git {' '.join(args)} failed: {detail}\n")
         raise SystemExit(2)
-    return result.stdout
+    # Stdout is repo paths: decode with the filesystem codec (surrogateescape) so every
+    # name round-trips through Path under any locale. "replace" would silently skip files.
+    return os.fsdecode(result.stdout)
 
 
 def discover(config: Config, diff_base: str | None) -> list[str]:
