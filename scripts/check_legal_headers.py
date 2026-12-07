@@ -101,6 +101,15 @@ class Finding:
     detail: str
 
 
+def _display(path: str) -> str:
+    """A repo path as real UTF-8 text for reports (file I/O keeps the fsdecoded form)."""
+    return os.fsencode(path).decode("utf-8", errors="replace")
+
+
+def _report_row(finding: Finding) -> dict[str, str]:
+    return {**asdict(finding), "path": _display(finding.path)}
+
+
 @dataclass
 class Config:
     root: Path
@@ -124,7 +133,7 @@ def load_config(root: Path) -> Config:
     try:
         raw = json.loads(cfg_path.read_text(encoding="utf-8"))
         license_id = raw["license-id"]
-    except (json.JSONDecodeError, KeyError) as exc:
+    except (ValueError, KeyError) as exc:  # JSON or UTF-8 decode errors
         sys.stderr.write(f"error: {cfg_path} invalid: {exc!r}\n")
         raise SystemExit(2) from exc
     # Config paths must stay inside the repo — reject absolute or ..-escaping
@@ -394,8 +403,8 @@ def main() -> int:
 
     if args.report_json:
         report = {
-            MECHANICAL: [asdict(f) for f in findings if f.kind == MECHANICAL],
-            NON_MECHANICAL: [asdict(f) for f in findings if f.kind == NON_MECHANICAL],
+            MECHANICAL: [_report_row(f) for f in findings if f.kind == MECHANICAL],
+            NON_MECHANICAL: [_report_row(f) for f in findings if f.kind == NON_MECHANICAL],
         }
         Path(args.report_json).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
@@ -406,7 +415,7 @@ def main() -> int:
     if findings:
         print(f"legal-headers: {len(findings)} finding(s):")
         for f in findings:
-            print(f"  [{f.kind}] {f.path}: {f.problem} — {f.detail}")
+            print(f"  [{f.kind}] {_display(f.path)}: {f.problem} — {f.detail}")
         print("hint: run `python3 scripts/check_legal_headers.py --fix` for mechanical findings")
         return 1
     print("legal-headers: OK")
