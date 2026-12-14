@@ -11,7 +11,7 @@ use crate::errors::Error;
 const UPDATE_CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60; // 24 hours
 
 /// Pending update staged for next launch.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingUpdate {
     /// "pip" for Python package, "launcher" for binary self-update.
     pub kind: String,
@@ -40,7 +40,7 @@ pub struct PendingUpdate {
 /// Schema v3+ only. Persisted so the launcher can skip the network on
 /// subsequent invocations and still know which SDK + extension versions
 /// are staged on disk.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CapabilityCache {
     /// Deployment host (e.g. `huitzo.ai`).
     pub deployment: String,
@@ -55,7 +55,7 @@ pub struct CapabilityCache {
 }
 
 /// Launcher state persisted at `~/.huitzo/manifest.json`.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Manifest {
     pub schema_version: u32,
     pub python_path: String,
