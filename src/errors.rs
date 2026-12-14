@@ -581,6 +581,18 @@ impl fmt::Debug for Error {
     }
 }
 
+/// The dedicated exit code of `huitzo --launcher-python` when the script
+/// could not be run at all (#86): no managed venv interpreter, no script or
+/// not a file, a failed spawn, or a child killed without an exit code.
+///
+/// Neither 0 nor 2 on purpose. Claude Code reads exit 2 from a PreToolUse
+/// hook as BLOCK and on Stop as "keep the turn going", so an environment
+/// problem must not block every tool call; exit 0 would report a hook that
+/// never ran as a pass. 3 is not produced by [`exit_code`] and by
+/// `--launcher-detect` (which use only 0/1 and the sysexits band), and a
+/// script's own exit code — including 2 — propagates as itself.
+pub const LAUNCHER_PYTHON_ERROR: i32 = 3;
+
 /// Exit codes following sysexits.h conventions.
 pub fn exit_code(err: &Error) -> i32 {
     match err {
@@ -791,6 +803,93 @@ mod tests {
                 assert!(line.contains("--fingerprint"), "unchecked: {line}");
             }
         }
+    }
+
+    /// #86: 3 is the `--launcher-python` environment-failure code, and a
+    /// hook wrapper branches on it, so nothing in the `Error` table may
+    /// claim it (and nothing may claim 2, which Claude Code reads as
+    /// BLOCK). This walks one error per distinct exit code in the table.
+    #[test]
+    fn launcher_python_error_code_is_claimed_by_nothing_else() {
+        let table = [
+            Error::NoPython {
+                searched: vec![],
+                provision: None,
+            },
+            Error::VenvCreate {
+                interpreter: String::new(),
+                detail: String::new(),
+            },
+            Error::VenvRemove(String::new()),
+            Error::UvUnavailable(String::new()),
+            Error::PipInstall(String::new()),
+            Error::FeedUnavailable {
+                url: String::new(),
+                cause: FeedError::Status(500),
+            },
+            Error::NoWheel {
+                platform: String::new(),
+                python_version: None,
+                feed_version: String::new(),
+                available: vec![],
+            },
+            Error::UnsupportedPlatform {
+                os: String::new(),
+                arch: String::new(),
+                reason: UnsupportedReason::Unknown,
+            },
+            Error::LauncherTooOld {
+                launcher: String::new(),
+                required: String::new(),
+                feed_version: String::new(),
+                remedy: String::new(),
+            },
+            Error::InstallVerify {
+                wheel: String::new(),
+                python: String::new(),
+                detail: String::new(),
+            },
+            Error::Network(String::new()),
+            Error::ProxyConfig {
+                var: String::new(),
+                value: String::new(),
+            },
+            Error::CaBundle {
+                path: String::new(),
+                detail: String::new(),
+            },
+            Error::Manifest(String::new()),
+            Error::SelfUpdate(String::new()),
+            Error::Exec(String::new()),
+            Error::TrustViolation {
+                host: String::new(),
+                stored: String::new(),
+            },
+            Error::BundleVerify {
+                reason: String::new(),
+            },
+            Error::FingerprintMismatch {
+                host: String::new(),
+            },
+            Error::FingerprintRequired,
+            Error::TrustRotate(String::new()),
+            Error::ConsentDeclined,
+            Error::LocalCliUnavailable {
+                checkout: String::new(),
+                managed: String::new(),
+                searched: vec![],
+            },
+        ];
+        let codes: Vec<i32> = table.iter().map(exit_code).collect();
+        assert!(
+            !codes.contains(&LAUNCHER_PYTHON_ERROR),
+            "a table error claims 3: {codes:?}"
+        );
+        assert!(
+            !codes.contains(&2),
+            "a table error returns 2 (BLOCK): {codes:?}"
+        );
+        assert!(!codes.contains(&0), "a table error returns 0: {codes:?}");
     }
 
     #[test]

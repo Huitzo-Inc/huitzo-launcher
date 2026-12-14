@@ -19,6 +19,7 @@ A lightweight Rust binary (~3-5 MB) that manages the Huitzo CLI's Python environ
 | nix | 0.31 | Unix process management (unix only) |
 | flate2 | 1 | gzip decompression (pure Rust, no system zlib) |
 | zip | 7 | Windows release archive (windows only) |
+| windows-sys | 0.101 | Job Object for `--launcher-python` child lifetime (windows only) — raw API bindings, no C dependency |
 
 ## Architecture
 
@@ -40,6 +41,7 @@ src/
 ├── capabilities.rs   # Capability detection types
 ├── prober.rs         # Capability prober (huitzo/claude/git detection)
 ├── local_cli.rs      # Local huitzo_cli detection (delegate / run-local / refuse)
+├── launcher_python.rs # `--launcher-python` hook path (#86): bare managed-venv script run
 ├── exec.rs           # Exec into Python CLI
 ├── dirs.rs           # Platform-specific directory resolution
 └── errors.rs         # Error types
@@ -54,6 +56,7 @@ src/
 - **Pure Rust decompression** — `flate2` with `miniz_oxide` backend and `zip` with `deflate` backend avoid system library dependencies. This is necessary for cross-compilation to Linux musl and macOS.
 - **Release manifest integrity is SHA-256 only, unsigned** — `download.rs` fetches `cli-release.json` and verifies each wheel against a SHA-256 published *inside that same feed*. There is no signature on the manifest itself, so a compromised feed (or an unpinned `HUITZO_RELEASE_URL`/`HUITZO_RELEASE_DOWNLOAD_URL`) controls both the hash and the wheel it hashes. Ed25519 signing of the release manifest is tracked separately as **S57** and is not implemented — do not claim it is.
 - **Consent ledger is append-only and local** — `~/.huitzo/consent.jsonl` records every install consent decision (grant and decline) but is never transmitted. This is a legal requirement, not a feature preference.
+- **`--launcher-python` runs a script and nothing else** (#86) — Claude Code plugin hooks execute `huitzo --launcher-version --launcher-python hook.py <event>` in exec form (no shell) on native Windows. Exit 2 means BLOCK there, so this path must never return 2 by accident: the flag is checked **before every other flag** including `--launcher-version` (which older launchers answer with version + exit 0 — hooks fail open on them), the path runs no update check / capability refresh / `uv` staging / local-CLI detection / consent / network and writes no file, and environment failures exit a dedicated 3 (`errors::LAUNCHER_PYTHON_ERROR`). On Unix the launcher execs into the interpreter; on Windows it spawns it inside a `KILL_ON_JOB_CLOSE` Job Object so a hook timeout that kills the launcher also kills Python. `-X` and `utf8` must be **separate argv elements** — CPython silently ignores the joined `"-X utf8"` single-element form, which left hook stdout on cp1252 on real Windows.
 
 ## Build & Test
 

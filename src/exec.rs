@@ -100,8 +100,13 @@ fn utf8_mode_env(user_set: bool) -> Option<(&'static str, &'static str)> {
     }
 }
 
+/// `execvp` into `venv_python` with `args` as its argv (argv[0] included).
+///
+/// `pub(crate)` rather than private: the `--launcher-python` path (#86) execs
+/// a bare script interpreter through this, without the `HUITZO_MANAGED` /
+/// PATH-prelude that [`exec_into_python`] sets up for the CLI itself.
 #[cfg(unix)]
-fn exec_unix(venv_python: &Path, args: &[String]) -> Result<(), Error> {
+pub(crate) fn exec_unix(venv_python: &Path, args: &[String]) -> Result<(), Error> {
     use std::ffi::CString;
 
     let python_str = venv_python
