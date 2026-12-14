@@ -3,6 +3,37 @@
 Launcher releases are tagged `v<version>` (CLI releases use `cli-v*`).
 Entries before 0.4.0 live in the GitHub release notes.
 
+## Unreleased
+
+Startup-cost and rate-limit fixes for the per-invocation update check
+(Huitzo-Inc/huitzo-launcher#69).
+
+### Changed
+
+- **The update check never blocks a command.** The once-per-24 h GitHub check
+  used to run inside the crossing invocation, waiting up to 5 s (measured
+  ~2.8 s on Windows). The launcher now stamps `last_update_check` and spawns a
+  hidden, detached copy of itself (`--launcher-background-check`, null stdio,
+  own session on Unix, `DETACHED_PROCESS` on Windows) and continues at once.
+  Results — staged updates, deferral notices — apply one run **later** than
+  before. If the spawn fails the round is skipped, not run inline.
+- **The launcher-version request carries the GitHub token.** `GITHUB_TOKEN`
+  (else `GH_TOKEN`) is attached as `Authorization: Bearer …` to the
+  `api.github.com` releases call, the same relief the CLI wheel feed already
+  had. No token is ever sent to a non-GitHub host.
+- **The launch-time venv health check no longer spawns Python.** The
+  `import huitzo_cli` probe (~70 ms on Linux, ~200 ms on Windows, every
+  command) is replaced by file checks: interpreter, `pyvenv.cfg`, and the
+  installed CLI's `dist-info`/package directory in site-packages. The full
+  import probe still gates every install/update (`install::verify_install`)
+  and runs before a flagged venv is destroyed, so a genuinely broken venv is
+  still rebuilt — one file-check-and-probe away, not on the hot path.
+- **`HUITZO_SKIP_UPDATE_CHECK` skip-value rule unified.** It now skips only
+  when the value, trimmed and lowercased, is `1`, `true`, `yes` or `on` — the
+  rule the Python CLI checker documents. Values that used to skip in the
+  launcher (`x`, `off`, `none`, any other junk) no longer do; `on` now skips
+  on both sides where it previously only skipped here.
+
 ## 0.4.0 (unreleased)
 
 Security release for the deployment trust-key rotation (Huitzo-Inc/huitzo#2369).
