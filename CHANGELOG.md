@@ -3,7 +3,7 @@
 Launcher releases are tagged `v<version>` (CLI releases use `cli-v*`).
 Entries before 0.4.0 live in the GitHub release notes.
 
-## Unreleased
+## 0.5.0
 
 Startup-cost and rate-limit fixes for the per-invocation update check
 (Huitzo-Inc/huitzo-launcher#69).
@@ -52,7 +52,7 @@ Startup-cost and rate-limit fixes for the per-invocation update check
   kills the script; on Unix the launcher execs into it
   (huitzo-launcher#86).
 
-## 0.4.0 (unreleased)
+## 0.4.0
 
 Security release for the deployment trust-key rotation (Huitzo-Inc/huitzo#2369).
 Threat model: an on-path attacker who holds a deployment's old signing key.
