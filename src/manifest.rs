@@ -1,6 +1,8 @@
 // Copyright (c) 2026 Huitzo Inc. All rights reserved.
 // SPDX-License-Identifier: LicenseRef-Huitzo-Source-Available
 
+use std::io::Write;
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -128,13 +130,81 @@ pub fn save(manifest: &Manifest) -> Result<(), Error> {
     let json = serde_json::to_string_pretty(manifest)
         .map_err(|e| Error::Manifest(format!("Failed to serialize manifest: {e}")))?;
 
-    let tmp_path = path.with_extension("tmp");
-    std::fs::write(&tmp_path, &json)
-        .map_err(|e| Error::Manifest(format!("Failed to write manifest: {e}")))?;
-    std::fs::rename(&tmp_path, &path)
-        .map_err(|e| Error::Manifest(format!("Failed to rename manifest: {e}")))?;
+    write_atomic(&path, &json)
+}
 
-    Ok(())
+/// Publish `json` at `path` atomically: a unique sibling temp file, then a
+/// rename over `path`.
+///
+/// #69 gave this file concurrent writers: the foreground launcher stamping
+/// `last_update_check`, the detached `--launcher-background-check` process
+/// storing its result, and every other launcher on the machine. ONE fixed
+/// temp path (the pre-fix `manifest.tmp`) lets two such writers interleave
+/// bytes inside the same temp and rename corrupt JSON into place, or a
+/// rename fail because the other already moved the file. The
+/// `<name>.<pid>.<seq>.tmp` staging — created exclusively, the same scheme
+/// as `keys::stage` — gives every writer a temp file only it touches, so
+/// each rename publishes a complete file: last writer wins, and the file
+/// on disk is always *a* manifest, never a merge of two. Any error removes
+/// the temp file (one left behind by a killed process is inert: nothing
+/// reads `*.tmp`).
+fn write_atomic(path: &Path, json: &str) -> Result<(), Error> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+        Error::Manifest(format!("manifest path {} has no file name", path.display()))
+    })?;
+    let tmp = path.with_file_name(format!(
+        "{name}.{}.{}.tmp",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = (|| -> Result<(), Error> {
+        // create_new: if a stale temp from a killed process of the same
+        // pid somehow exists, fail rather than write through it.
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| Error::Manifest(format!("Failed to write manifest: {e}")))?;
+        file.write_all(json.as_bytes())
+            .map_err(|e| Error::Manifest(format!("Failed to write manifest: {e}")))?;
+        Ok(())
+    })();
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    rename_publish(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        Error::Manifest(format!("Failed to rename manifest: {e}"))
+    })
+}
+
+/// Rename `tmp` over `path`.
+#[cfg(not(windows))]
+fn rename_publish(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    std::fs::rename(tmp, path)
+}
+
+/// Rename `tmp` over `path`, retrying briefly on Windows.
+///
+/// `std::fs::rename` replaces an existing destination on Windows (it is
+/// `MoveFileExW` with `REPLACE_EXISTING`), but a concurrent reader holding
+/// `manifest.json` open without share-delete makes the replacement fail
+/// with access denied (os error 5). Retry 5 times with 10 ms between
+/// attempts; callers of `save` already treat a failed save as "skip", so
+/// giving up is not fatal.
+#[cfg(windows)]
+fn rename_publish(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    let mut result = std::fs::rename(tmp, path);
+    for _ in 0..4 {
+        if result.is_err() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            result = std::fs::rename(tmp, path);
+        }
+    }
+    result
 }
 
 /// Check if the update check interval has elapsed.
@@ -283,5 +353,116 @@ mod tests {
             capability_cache: None,
         };
         assert!(!needs_update_check(&manifest));
+    }
+
+    // HUITZO_HOME is process-global; serialize tests that mutate it so
+    // parallel runners don't stomp on each other's tempdirs (same guard
+    // pattern as the keys/consent test modules).
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn test_manifest(seed: u32) -> Manifest {
+        Manifest {
+            schema_version: 3,
+            // The padding makes each writer's JSON a DIFFERENT length:
+            // the contention that corrupts a shared temp is a short write
+            // landing on a longer one (equal-length full writes simply
+            // replace each other cleanly, even in the old single-temp
+            // code). Varying length per writer reproduces real stamps,
+            // whose timestamps and pending-update blocks differ in size.
+            python_path: format!("/usr/bin/{}python.{seed}", "x".repeat(seed as usize)),
+            python_version: format!("{seed}.0"),
+            huitzo_version: format!("0.{seed}.0"),
+            launcher_version: format!("0.{seed}.1"),
+            last_update_check: seed as u64,
+            pending_update: None,
+            created_at: 0,
+            install_source: None,
+            wheel_platform: None,
+            active_deployment: None,
+            capability_cache: None,
+        }
+    }
+
+    #[test]
+    fn concurrent_saves_never_corrupt_the_manifest() {
+        // #69 gave the manifest concurrent writers (foreground stamp, the
+        // detached background check, other launchers), all of which call
+        // save(). 8 threads x 50 saves, released together from a barrier
+        // each round so they collide on the temp path every round, with
+        // distinct values AND distinct lengths (equal-length writes simply
+        // replace each other cleanly). Against the old single-fixed-temp
+        // implementation this fails: renames fail once the first writer
+        // moves the shared temp out from under the rest (save() returns
+        // Err), and the surviving temp bytes are a hybrid. With unique
+        // temp files every save succeeds and the file is always one
+        // writer's complete manifest.
+        const THREADS: usize = 8;
+        const ROUNDS: usize = 50;
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        unsafe { std::env::set_var("HUITZO_HOME", dir.path()) };
+
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let failures = std::sync::Arc::new(AtomicUsize::new(0));
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+        let threads: Vec<_> = (0..THREADS as u32)
+            .map(|i| {
+                let barrier = std::sync::Arc::clone(&barrier);
+                let failures = std::sync::Arc::clone(&failures);
+                std::thread::spawn(move || {
+                    for _ in 0..ROUNDS {
+                        // Stomp on the other writers' temp every round.
+                        let _ = barrier.wait();
+                        if save(&test_manifest(i)).is_err() {
+                            failures.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let failures = failures.load(Ordering::Relaxed);
+
+        let home = dir.path();
+        let text = std::fs::read_to_string(home.join("manifest.json"))
+            .expect("manifest must exist after concurrent saves");
+        let saved: Manifest =
+            serde_json::from_str(&text).expect("manifest must parse — saves must not interleave");
+        let written: Vec<(String, String, String)> = (0..THREADS as u32)
+            .map(|i| fingerprint(&test_manifest(i)))
+            .collect();
+        assert!(
+            written.contains(&fingerprint(&saved)),
+            "final manifest is a hybrid of two writers: {saved:?}"
+        );
+
+        let leftovers: Vec<_> = std::fs::read_dir(home)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp files left behind: {leftovers:?}"
+        );
+        assert_eq!(
+            failures, 0,
+            "{failures} save(s) failed: a shared temp path cannot be renamed by \
+             every writer at once"
+        );
+
+        unsafe { std::env::remove_var("HUITZO_HOME") };
+    }
+
+    /// The fields each writer varies; equal fingerprints mean the file on
+    /// disk is one writer's manifest, start to finish.
+    fn fingerprint(m: &Manifest) -> (String, String, String) {
+        (
+            m.python_path.clone(),
+            m.huitzo_version.clone(),
+            m.launcher_version.clone(),
+        )
     }
 }
