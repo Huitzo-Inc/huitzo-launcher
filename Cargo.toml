@@ -37,6 +37,15 @@ nix = { version = "0.31", features = ["process", "user"] }
 # Windows uv release archive is a `.zip`; only needed there. Pure-Rust deflate.
 [target.'cfg(windows)'.dependencies]
 zip = { version = "7", default-features = false, features = ["deflate"] }
+# Job Object with KILL_ON_JOB_CLOSE for `--launcher-python` (#86): when
+# Claude Code kills the hook process on timeout, the Python child must die
+# with it. Raw API bindings, no C dependency — cross-compiles unchanged.
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 httpmock = "0.8"
