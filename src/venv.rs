@@ -16,27 +16,109 @@ use crate::dirs;
 use crate::errors::Error;
 use crate::uv;
 
-/// Check if the managed venv is healthy.
+/// Check if the managed venv is healthy — cheaply, on every launch.
 ///
 /// A venv is healthy if:
 /// 1. The Python binary exists and is a file
 /// 2. pyvenv.cfg exists
-/// 3. `import huitzo_cli` succeeds
-pub fn is_healthy() -> bool {
+/// 3. the CLI the manifest records is present in site-packages — either as
+///    `huitzo-<version>.dist-info` (the record `pip install` leaves) or as a
+///    `huitzo_cli/` package directory with an `__init__.py`
+///
+/// This is file checks only — no interpreter is spawned — because it runs on
+/// EVERY invocation and the import probe it replaces cost ~70 ms on Linux and
+/// ~200 ms on Windows per command. The full [`cli_imports`] probe still runs
+/// where its cost is already paid: after every install/update, as
+/// [`crate::install::verify_install`] (#M8 — the reason this probe existed in
+/// the first place, 14e91cd: it was the only gate between a broken install and
+/// a false "Installed" line, and `verify_install` replaced it there), and in
+/// `main.rs` as the confirmation before a flagged venv is destroyed. The
+/// residual gap is documented at that call site.
+pub fn is_healthy(expected_version: &str) -> bool {
     let python = dirs::venv_python();
     let pyvenv_cfg = dirs::venv_dir().join("pyvenv.cfg");
 
-    if !python.is_file() || !pyvenv_cfg.is_file() {
-        return false;
-    }
+    python.is_file() && pyvenv_cfg.is_file() && cli_installed(expected_version)
+}
 
-    // Verify huitzo_cli is importable
+/// The full import probe: spawn the venv's Python and `import huitzo_cli`.
+///
+/// ~70 ms on Linux, ~200 ms on Windows — deliberately NOT on the launch hot
+/// path (#69). Call it only where a few seconds are about to be spent anyway
+/// (the rebuild decision) or after an install, where the result changes what
+/// the manifest may claim. `-P` for the reason `install.rs` gives for its
+/// probe: without it a `huitzo_cli/` directory in the invocation cwd satisfies
+/// the import and vouches for code the real `-P` invocation never loads. A
+/// managed venv is guaranteed 3.11+ so the flag always exists there; a
+/// hand-built older venv errors on the flag and is treated as unhealthy,
+/// which is the safe direction from a position that rebuilds anyway.
+pub fn cli_imports() -> bool {
+    let python = dirs::venv_python();
     Command::new(&python)
-        .args(["-c", "import huitzo_cli"])
+        .args(["-P", "-c", "import huitzo_cli"])
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
         .is_ok_and(|s| s.success())
+}
+
+/// Whether site-packages shows evidence of the CLI the manifest records.
+///
+/// The dist-info form is version-checked: a venv that carries a *different*
+/// huitzo than the manifest claims fails the cheap check and reaches the
+/// [`cli_imports`] confirmation. The package-directory form is deliberately
+/// version-agnostic — it is exactly what the old import probe could vouch for
+/// (that *an* importable `huitzo_cli` is installed), and keeping it means a
+/// healthy, merely-drifted environment never falls through to the expensive
+/// probe on every launch.
+fn cli_installed(expected_version: &str) -> bool {
+    let expected = (!expected_version.is_empty())
+        .then(|| format!("huitzo-{}.dist-info", expected_version.to_lowercase()));
+    site_packages_dirs().iter().any(|sp| {
+        let Ok(entries) = std::fs::read_dir(sp) else {
+            return false;
+        };
+        entries.flatten().any(|entry| {
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            if name == "huitzo_cli" {
+                return entry.path().join("__init__.py").is_file();
+            }
+            name.ends_with(".dist-info")
+                && match expected.as_deref() {
+                    // With no version recorded, ANY huitzo dist-info is
+                    // evidence of an install; requiring a match there would
+                    // guarantee a rebuild for a perfectly good venv.
+                    Some(e) => name == e,
+                    None => name.starts_with("huitzo-"),
+                }
+        })
+    })
+}
+
+/// Where a venv keeps installed packages, across platforms and Pythons.
+///
+/// CPython (and therefore `uv venv`) uses `Lib\\site-packages` on Windows and
+/// `lib/pythonX.Y/site-packages` on Unix. Rather than parse the version out of
+/// pyvenv.cfg, list `lib/` and take every `python*` directory — a venv has at
+/// most one, so this costs two directory reads and survives a version bump of
+/// the managed interpreter with no code change.
+fn site_packages_dirs() -> Vec<PathBuf> {
+    let venv = dirs::venv_dir();
+    let mut dirs = vec![venv.join("Lib").join("site-packages")];
+    if let Ok(entries) = std::fs::read_dir(venv.join("lib")) {
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .to_lowercase()
+                .starts_with("python")
+            {
+                dirs.push(entry.path().join("site-packages"));
+            }
+        }
+    }
+    dirs
 }
 
 /// Create the managed venv with `uv venv --python <spec>`.
@@ -152,6 +234,153 @@ fn cfg_value(cfg: &str, key: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // --- #69: the cheap launch-path health check ---------------------------
+
+    /// `$HUITZO_HOME` is process-global; serialize the tests that point it at
+    /// a scratch tree (same pattern as the feed-env guard in `download.rs`).
+    static HOME_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn with_home<T>(f: impl FnOnce(&Path) -> T) -> T {
+        let _guard = HOME_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        unsafe { std::env::set_var("HUITZO_HOME", dir.path()) };
+        let out = f(dir.path());
+        unsafe { std::env::remove_var("HUITZO_HOME") };
+        out
+    }
+
+    /// Lay out `$HUITZO_HOME/venv` like a managed environment.
+    ///
+    /// `python` is the CONTENTS of the interpreter file (`None` = no
+    /// interpreter at all — pass garbage to prove no spawn happens). `pkg`
+    /// packages go into both the Unix and the Windows site-packages location,
+    /// so the assertions hold on either platform.
+    fn make_venv(python: Option<&str>, cfg: bool, dist_info: Option<&str>, pkg: bool) {
+        let venv = dirs::venv_dir();
+        std::fs::create_dir_all(&venv).unwrap();
+        if let Some(contents) = python {
+            let py = dirs::venv_python();
+            std::fs::create_dir_all(py.parent().unwrap()).unwrap();
+            std::fs::write(&py, contents).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&py, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        if cfg {
+            std::fs::write(
+                venv.join("pyvenv.cfg"),
+                "home = /usr/bin\nversion_info = 3.13.1\n",
+            )
+            .unwrap();
+        }
+        let sites = [
+            venv.join("lib").join("python3.13").join("site-packages"),
+            venv.join("Lib").join("site-packages"),
+        ];
+        for sp in sites {
+            std::fs::create_dir_all(&sp).unwrap();
+            if let Some(name) = dist_info {
+                std::fs::create_dir_all(sp.join(name)).unwrap();
+            }
+            if pkg {
+                let p = sp.join("huitzo_cli");
+                std::fs::create_dir_all(&p).unwrap();
+                std::fs::write(p.join("__init__.py"), "").unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_complete_venv_is_healthy_without_spawning_anything() {
+        with_home(|_home| {
+            // The interpreter is GARBAGE bytes: if the check spawned it, this
+            // would report unhealthy. File checks only, on every launch.
+            make_venv(
+                Some("#!/no/such/interpreter\ngarbage"),
+                true,
+                Some("huitzo-0.11.1.dist-info"),
+                false,
+            );
+            assert!(is_healthy("0.11.1"));
+        });
+    }
+
+    #[test]
+    fn a_venv_with_no_installed_cli_is_unhealthy() {
+        // Missing dist-info AND missing package dir — the #61 shape this
+        // whole check exists to catch, at zero process spawns.
+        with_home(|_home| {
+            make_venv(Some("bin"), true, None, false);
+            assert!(!is_healthy("0.11.1"));
+        });
+    }
+
+    #[test]
+    fn a_venv_with_a_dist_info_for_another_version_is_unhealthy() {
+        with_home(|_home| {
+            make_venv(Some("bin"), true, Some("huitzo-0.10.1.dist-info"), false);
+            assert!(!is_healthy("0.11.1"));
+        });
+    }
+
+    #[test]
+    fn a_venv_without_pyvenv_cfg_is_unhealthy() {
+        with_home(|_home| {
+            make_venv(Some("bin"), false, Some("huitzo-0.11.1.dist-info"), false);
+            assert!(!is_healthy("0.11.1"));
+        });
+    }
+
+    #[test]
+    fn a_venv_without_a_python_is_unhealthy() {
+        with_home(|_home| {
+            make_venv(None, true, Some("huitzo-0.11.1.dist-info"), true);
+            assert!(!is_healthy("0.11.1"));
+        });
+    }
+
+    #[test]
+    fn the_package_dir_counts_whatever_its_version() {
+        // Parity with the old import probe, which vouched for "an importable
+        // huitzo_cli exists" and never read the version: a drifted-but-working
+        // environment passes the cheap check and never pays the probe. The
+        // version-matched dist-info is a tightening, not a loosening.
+        with_home(|_home| {
+            make_venv(Some("bin"), true, Some("huitzo-0.10.1.dist-info"), true);
+            assert!(is_healthy("0.11.1"));
+        });
+    }
+
+    #[test]
+    fn an_unversioned_manifest_accepts_any_huitzo_dist_info() {
+        // `huitzo_version` is never empty for a manifest we write, but the
+        // empty expectation must not be a guaranteed rebuild.
+        with_home(|_home| {
+            make_venv(Some("bin"), true, Some("huitzo-0.9.0.dist-info"), false);
+            assert!(is_healthy(""));
+        });
+    }
+
+    #[test]
+    fn the_import_probe_reports_false_rather_than_crashing() {
+        // Garbage where the interpreter should be, and a venv that is absent
+        // entirely: both are `false`, never a panic and never a hang.
+        with_home(|_home| {
+            make_venv(
+                Some("garbage-not-an-interpreter"),
+                true,
+                Some("huitzo-0.11.1.dist-info"),
+                false,
+            );
+            assert!(!cli_imports());
+        });
+        with_home(|_home| {
+            assert!(!cli_imports());
+        });
+    }
 
     /// The exact `pyvenv.cfg` `uv venv 0.8.17` writes — no `base-executable`.
     const UV_CFG: &str = "home = /home/u/.huitzo/python/cpython-3.13.7-linux-x86_64-gnu/bin\n\

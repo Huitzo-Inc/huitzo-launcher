@@ -123,6 +123,29 @@ huitzo --launcher-trust-rotate --fingerprint <value>
                                        # Re-pin a deployment's rotated key (below)
 ```
 
+### Update checks
+
+Before each command the launcher decides whether it is time to look for newer
+launcher and CLI releases — at most once per 24 hours, recorded in
+`~/.huitzo/manifest.json`. When it is, the command that crosses the line
+**does not wait for the network**: it launches a hidden, detached copy of
+itself to do the checking and continues immediately. Whatever that copy finds
+(a staged launcher or CLI update, a deferral notice) is shown and applied on
+the **next** run, not mid-command, so no invocation is ever delayed by a slow
+or blackholed GitHub. The copy writes nothing but the manifest, prints
+nothing, and never installs anything on its own.
+
+Both release checks send a GitHub token (`GITHUB_TOKEN`, else `GH_TOKEN`) as
+`Authorization: Bearer …` when one is set in the environment and the request
+goes to `api.github.com` — raising the 60 req/hour unauthenticated allowance
+that shared CI egress IPs exhaust routinely. No token is ever sent to another
+host.
+
+Set `HUITZO_SKIP_UPDATE_CHECK=1` (also `true`, `yes`, `on`) to turn both
+launcher checks off; see the table below for the exact value rule. The Python
+CLI has its own, separate `huitzo pack dev` dependency check (PyPI, cached in
+`~/.config/huitzo/update_check.json`) that honours the same variable.
+
 ### Plugin hooks: `--launcher-python`
 
 `huitzo --launcher-python <script.py> [args…]` runs `<script.py>` on the
@@ -193,7 +216,7 @@ which interpreter runs. An environment you activated yourself (`VIRTUAL_ENV`,
 |----------|---------|
 | `HUITZO_HOME` | Override home directory (default: `~/.huitzo/`) |
 | `HUITZO_INDEX_URL` | Override PyPI index (e.g., TestPyPI URL) |
-| `HUITZO_SKIP_UPDATE_CHECK` | Disable background update checks |
+| `HUITZO_SKIP_UPDATE_CHECK` | Skip the launcher's update checks when set to `1`, `true`, `yes` or `on` (case- and space-insensitive). Any other value — including `0`, `false`, `no`, `x` and empty — does **not** skip. The Python CLI's update checker honours the same rule. |
 | `HUITZO_ASSUME_YES` | Grant install consent non-interactively (still recorded in the consent ledger) |
 | `HUITZO_BOOTSTRAP_CONSENTED` | Set by `install.sh`/`install.ps1` after up-front consent so first-run bootstrap does not re-prompt |
 | `HUITZO_LAUNCHER_FORCE` | Always delegate to `~/.huitzo/venv`, skipping local-checkout detection (same as `--use-installed`) |

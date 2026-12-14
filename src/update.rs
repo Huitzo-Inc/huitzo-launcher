@@ -31,10 +31,20 @@ const RETRY_AFTER_SECS: u64 = 24 * 60 * 60;
 const RESTORE_ATTEMPTS: u32 = 5;
 const RESTORE_BACKOFF_MS: u64 = 100;
 
+/// Values of `HUITZO_SKIP_UPDATE_CHECK` that mean "skip", after trimming and
+/// lowercasing. Anything else — including empty, `0`, `false`, `no` and
+/// nonsense like `x` — does NOT skip (#69).
+///
+/// This is the one rule shared with the Python CLI's `update_checker.py`;
+/// previously the launcher skipped on any non-empty value except `0`/`false`
+/// while the CLI skipped only on `1`/`true`/`yes`, so a value like `x` or `on`
+/// silenced one checker and not the other.
+const SKIP_VALUES: [&str; 4] = ["1", "true", "yes", "on"];
+
 /// Check if update checking is disabled via environment variable.
 pub fn should_skip() -> bool {
     std::env::var("HUITZO_SKIP_UPDATE_CHECK")
-        .is_ok_and(|v| !v.is_empty() && v != "0" && v.to_lowercase() != "false")
+        .is_ok_and(|v| SKIP_VALUES.contains(&v.trim().to_lowercase().as_str()))
 }
 
 /// Returns true if this binary was installed by Homebrew.
@@ -50,25 +60,64 @@ pub fn is_homebrew_install() -> bool {
         .is_some_and(|s| s.contains("/Cellar/") || s.contains("/homebrew/"))
 }
 
-/// Run the update check synchronously, waiting at most 5 seconds for it.
+/// Hidden flag naming the detached update-check process (#69).
 ///
-/// The 5 seconds bound the *user's* wait, not the request: `recv_timeout`
-/// abandons the waiter and returns, it does not cancel anything, and the
-/// spawned thread keeps running until `execvp` replaces the process. The
-/// requests are bounded separately and for real, by the timeouts
-/// [`crate::download::http_agent`] puts on every call (M12) — without those a
-/// blackholed host left that thread alive with no way to end.
+/// A launch whose 24 h window has elapsed stamps the manifest and spawns
+/// *itself* with this flag instead of blocking on the network. The flag is
+/// hidden — not in `--help`, not for users — and its path never prints, never
+/// prompts, never installs, and exits 0 whatever happens.
+pub const BACKGROUND_CHECK_FLAG: &str = "--launcher-background-check";
+
+/// Hand the update check to a detached copy of this launcher and return
+/// immediately (#69).
 ///
-/// Blocking here at all is deliberate: it guarantees the manifest is written
-/// before `execvp` kills any detached thread.
-pub fn sync_check() {
-    let (tx, rx) = std::sync::mpsc::channel::<()>();
-    std::thread::spawn(move || {
-        background_check();
-        let _ = tx.send(());
-    });
-    // Proceed silently if the network is unreachable or slow.
-    let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
+/// The old [`sync_check`] blocked the user's command for up to 5 s (measured
+/// ~2.8 s on Windows for the two GitHub calls) once per 24 h. Now the
+/// foreground has already stamped `last_update_check` before calling this —
+/// so concurrent commands do not each spawn a checker — and the spawned
+/// process writes the result where the old code wrote it, one run later.
+///
+/// Detachment: null stdio on every platform, a new session on Unix (`setsid`,
+/// so terminal Ctrl-C never reaches the checker mid-request), and
+/// `DETACHED_PROCESS` + `CREATE_NO_WINDOW` on Windows, so no console window
+/// flashes. A spawn failure is a silent skip: the stamp means the next
+/// attempt is tomorrow's launch, not a retry storm, and there is no sync
+/// fallback to fall back TO.
+pub fn spawn_background_check() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg(BACKGROUND_CHECK_FLAG)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: `pre_exec` runs between fork and exec, where the handler may
+        // only make async-signal-safe calls. `setsid(2)` is one; nothing else
+        // the closure touches allocates or takes a lock. A failure here
+        // aborts the child's exec — `spawn` then reports an error and the
+        // caller skips, which is the designed outcome, not a crash.
+        unsafe {
+            cmd.pre_exec(|| {
+                nix::unistd::setsid()
+                    .map(|_| ())
+                    .map_err(std::io::Error::from)
+            });
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0010;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW);
+    }
+
+    let _ = cmd.spawn();
 }
 
 /// Update check: queries GitHub Releases for newer launcher and CLI versions.
@@ -76,6 +125,12 @@ pub fn sync_check() {
 /// Checks the launcher first (higher priority), then the CLI.
 /// Updates the manifest with the check timestamp and any pending update.
 /// Errors are silently ignored.
+///
+/// Runs in the detached process [`spawn_background_check`] starts (#69), not
+/// on the user's command — so it may print nothing (the child's stdio is
+/// null), prompt nothing, install nothing, and take as long as the network
+/// gives it (bounded per request by `download::http_agent`, M12). A staged
+/// update is noticed by the *next* launch.
 pub fn background_check() {
     let Some(mut m) = manifest::load() else {
         return;
@@ -125,13 +180,33 @@ fn check_launcher_version() -> Option<String> {
     }
 }
 
-/// Fetch all releases from GitHub Releases API.
-fn fetch_all_releases() -> Result<serde_json::Value, Error> {
-    let url = "https://api.github.com/repos/Huitzo-Inc/huitzo-launcher/releases";
-    let mut response = download::http_agent(download::FEED_BUDGET)?
+const LAUNCHER_RELEASES_URL: &str =
+    "https://api.github.com/repos/Huitzo-Inc/huitzo-launcher/releases";
+
+/// Build the GitHub Releases request for launcher versions (#69).
+///
+/// Splits request construction from the call so the headers are unit-testable
+/// with no network (`headers_ref`). It attaches the same
+/// `Authorization: Bearer` token [`crate::download::github_token_for`] gives
+/// the CLI feed — without it the launcher-version half of the check burned the
+/// 60-req/hour unauthenticated allowance that the adjacent CLI half had
+/// already raised, on the *same host*.
+fn launcher_releases_request(
+    url: &str,
+) -> Result<ureq::RequestBuilder<ureq::typestate::WithoutBody>, Error> {
+    let mut request = download::http_agent(download::FEED_BUDGET)?
         .get(url)
         .header("Accept", "application/vnd.github+json")
-        .header("User-Agent", "huitzo-launcher")
+        .header("User-Agent", "huitzo-launcher");
+    if let Some(token) = download::github_token_for(url) {
+        request = request.header("Authorization", format!("Bearer {token}"));
+    }
+    Ok(request)
+}
+
+/// Fetch all releases from the GitHub Releases API.
+fn fetch_all_releases() -> Result<serde_json::Value, Error> {
+    let mut response = launcher_releases_request(LAUNCHER_RELEASES_URL)?
         .call()
         .map_err(|e| {
             Error::Network(format!(
@@ -1505,5 +1580,119 @@ mod tests {
         let releases: serde_json::Value =
             serde_json::from_str(r#"{"message": "Not Found"}"#).unwrap();
         assert!(select_newest_release(&releases, |t| t.strip_prefix('v')).is_none());
+    }
+
+    // --- #69: one skip rule, and the token on the launcher-version fetch ---
+
+    /// Env vars are process-global; serialize the tests that poke them
+    /// (same pattern as `download.rs`'s feed-env guard).
+    static CHECK_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn with_env<T>(vars: &[(&str, Option<&str>)], f: impl FnOnce() -> T) -> T {
+        let _guard = CHECK_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        for (key, value) in vars {
+            match value {
+                Some(v) => unsafe { std::env::set_var(key, v) },
+                None => unsafe { std::env::remove_var(key) },
+            }
+        }
+        let out = f();
+        for (key, _) in vars {
+            unsafe { std::env::remove_var(key) };
+        }
+        out
+    }
+
+    #[test]
+    fn only_the_agreed_values_skip_the_update_check() {
+        // The table the Python CLI mirrors (`update_checker.py`). Values that
+        // used to skip here — "x", "off", "none" — no longer do; values that
+        // used to be launcher-only — "on" — now skip on both sides.
+        let table: [(&str, bool); 14] = [
+            ("1", true),
+            ("true", true),
+            ("yes", true),
+            ("on", true),
+            (" TRUE ", true),
+            ("On", true),
+            ("YES\n", true),
+            ("", false),
+            ("0", false),
+            ("false", false),
+            ("no", false),
+            ("x", false),
+            ("off", false),
+            ("none", false),
+        ];
+        for (value, skips) in table {
+            assert_eq!(
+                with_env(&[("HUITZO_SKIP_UPDATE_CHECK", Some(value))], should_skip),
+                skips,
+                "HUITZO_SKIP_UPDATE_CHECK={value:?} must {}skip",
+                if skips { "" } else { "not " }
+            );
+        }
+        assert!(
+            !with_env(&[("HUITZO_SKIP_UPDATE_CHECK", None)], should_skip),
+            "an unset variable must not skip"
+        );
+    }
+
+    #[test]
+    fn the_launcher_version_fetch_carries_the_github_token() {
+        // #69: the launcher-version request must get the same token the CLI
+        // feed already attaches on this host. No network — assert on the
+        // built request's headers.
+        let auth = |vars: (Option<&str>, Option<&str>)| {
+            with_env(
+                &[
+                    ("GITHUB_TOKEN", vars.0),
+                    ("GH_TOKEN", vars.1),
+                    ("HUITZO_SKIP_UPDATE_CHECK", None),
+                ],
+                || {
+                    launcher_releases_request(LAUNCHER_RELEASES_URL)
+                        .expect("request builder")
+                        .headers_ref()
+                        .expect("headers")
+                        .get("Authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string)
+                },
+            )
+        };
+        assert_eq!(
+            auth((Some("ghp_alpha"), None)).as_deref(),
+            Some("Bearer ghp_alpha"),
+            "GITHUB_TOKEN must be attached"
+        );
+        assert_eq!(
+            auth((None, Some("gh_beta"))).as_deref(),
+            Some("Bearer gh_beta"),
+            "GH_TOKEN must be attached"
+        );
+        assert_eq!(
+            auth((Some("ghp_alpha"), Some("gh_beta"))).as_deref(),
+            Some("Bearer ghp_alpha"),
+            "GITHUB_TOKEN wins when both are set"
+        );
+        assert_eq!(
+            auth((Some("   "), Some(""))).as_deref(),
+            None,
+            "a blank token is no token"
+        );
+        assert_eq!(
+            auth((None, None)).as_deref(),
+            None,
+            "with no token in the environment, none is sent"
+        );
+        // The host gate belongs to `github_token_for` (covered in
+        // download.rs): a token must never follow a redirected/overridden URL.
+        assert_eq!(
+            with_env(&[("GITHUB_TOKEN", Some("ghp_alpha"))], || {
+                download::github_token_for("https://example.invalid/releases")
+            }),
+            None
+        );
     }
 }

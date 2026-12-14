@@ -123,6 +123,15 @@ fn main() {
         launcher_trust_rotate(&args);
     }
 
+    // Hidden (#69): the detached update checker that step 4 of `run_with`
+    // spawns instead of blocking on the network. It lands here — run the
+    // check, record the result where the old sync path recorded it, exit 0
+    // whatever happens. No exec, no output, no prompt, no install.
+    if args.iter().any(|a| a == update::BACKGROUND_CHECK_FLAG) {
+        update::background_check();
+        std::process::exit(0);
+    }
+
     run_with(args, use_installed);
 }
 
@@ -373,8 +382,26 @@ fn run_with(args: Vec<String>, use_installed: bool) {
     // 1. Read manifest
     let manifest = manifest::load();
 
-    // 2. Check venv health
-    let healthy = manifest.is_some() && venv::is_healthy();
+    // 2. Check venv health. The cheap file check (µs, no spawn) runs on every
+    //    launch; the ~70-200 ms `import huitzo_cli` probe runs only in the
+    //    path that is about to spend seconds re-bootstrapping anyway, and
+    //    only to confirm the verdict — a venv the file check misjudges but
+    //    that still imports is kept, not wiped and re-downloaded. After an
+    //    install/update the full gate is `install::verify_install` (#M8),
+    //    which is what the probe guarded when it sat in `is_healthy` (#61).
+    //    Residual gap, stated plainly: a CLI that is installed (dist-info and
+    //    package dir present) but fails to import — a truncated file, a
+    //    broken dependency — now execs and dies with an ImportError instead
+    //    of being rebuilt at launch; there was no exec-time recovery path
+    //    before either, and `huitzo --launcher-bootstrap` is the repair.
+    let expected_cli = manifest
+        .as_ref()
+        .map(|m| m.huitzo_version.as_str())
+        .unwrap_or_default();
+    let mut healthy = manifest.is_some() && venv::is_healthy(expected_cli);
+    if !healthy && manifest.is_some() && venv::cli_imports() {
+        healthy = true;
+    }
 
     // 3. Bootstrap if unhealthy
     if !healthy && let Err(e) = bootstrap() {
@@ -382,18 +409,36 @@ fn run_with(args: Vec<String>, use_installed: bool) {
         std::process::exit(errors::exit_code(&e));
     }
 
-    // 4. Synchronous update check (bounded to 5 s) — must complete before execvp.
-    // On Unix, execvp(2) replaces the process image and kills all threads; a detached
-    // background thread never gets to write manifest.json. We block here (with timeout)
-    // so the manifest is always persisted before we hand off to Python.
-    if !update::should_skip() {
-        let needs_check = manifest.as_ref().is_some_and(manifest::needs_update_check);
-        if needs_check {
-            update::sync_check();
+    // 4. Update check, without ever blocking the user's command (#69). The
+    //    old sync_check blocked the crossing invocation up to 5 s (measured
+    //    ~2.8 s on Windows) once per 24 h. Now: stamp `last_update_check`
+    //    first — so concurrent commands do not each spawn a checker — then
+    //    hand the network work to a detached copy of this launcher. It
+    //    records its result exactly where the old code recorded it, so the
+    //    update / deferral notices surface on the NEXT launch; results apply
+    //    one run later, and nothing here waits on the network.
+    //
+    //    The stamp is written against a FRESH read of the manifest: step 3
+    //    may have just rebuilt it, and saving the copy loaded at step 1
+    //    would roll back that repair. Re-checking staleness on the loaded
+    //    copy also narrows the concurrent-spawn window to the load→save
+    //    span: a sibling launcher that stamped first stops us spawning a
+    //    second checker. If the stamp write fails we do not spawn (a checker
+    //    without the stamp invites a spawn per command); either way the next
+    //    attempt is tomorrow's launch.
+    if !update::should_skip()
+        && manifest.as_ref().is_some_and(manifest::needs_update_check)
+        && let Some(mut m) = manifest::load().filter(manifest::needs_update_check)
+    {
+        m.last_update_check = manifest::now_secs();
+        if manifest::save(&m).is_ok() {
+            update::spawn_background_check();
         }
     }
 
-    // 5. Reload manifest — sync_check may have written a pending update.
+    // 5. Reload manifest — this process's detached checker cannot have
+    //    written yet, but another launcher on this machine may have, and the
+    //    in-memory copy predates the stamp written above.
     let manifest = manifest::load().or(manifest);
 
     // 5.5 Clear the binary an update on this machine left behind. Windows
@@ -992,7 +1037,9 @@ fn print_detect_human(report: &prober::CapabilityReport) {
     }
 }
 
-/// Helper to clone manifest data for update (avoids requiring Clone on Manifest).
+/// Clone the manifest for the post-update rewrite. Not a plain `.clone()`:
+/// it deliberately drops `pending_update` (the caller is settling it) and
+/// `capability_cache` (the update may change what it describes).
 impl Manifest {
     fn clone_for_update(&self) -> Manifest {
         Manifest {

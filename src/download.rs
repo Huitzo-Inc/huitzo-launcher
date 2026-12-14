@@ -457,7 +457,10 @@ pub(crate) fn transport_failure(e: &ureq::Error, budget: Budget) -> FeedError {
 /// The host check is not cosmetic: `HUITZO_RELEASE_URL` can point anywhere, and
 /// attaching the user's token to an arbitrary host would hand it to whoever set
 /// that variable.
-fn github_token_for(url: &str) -> Option<String> {
+///
+/// `pub(crate)` so the launcher-version check in `update.rs` gets the same
+/// rate-limit relief on `api.github.com` as the CLI feed does (#69).
+pub(crate) fn github_token_for(url: &str) -> Option<String> {
     let host = url::Url::parse(url).ok()?.host_str()?.to_ascii_lowercase();
     if host != "api.github.com" {
         return None;
