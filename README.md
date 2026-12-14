@@ -116,6 +116,9 @@ huitzo --launcher-detect               # Emit the capability report (JSON)
 huitzo --launcher-detect --human       # Capability report (readable summary)
 huitzo --use-installed <command>       # Force the managed ~/.huitzo/venv, skipping
                                        # local-checkout detection
+huitzo --launcher-python <script.py> [args…]
+                                       # Run a script on the managed venv's Python
+                                       # — Claude Code plugin hooks (below)
 huitzo --launcher-trust-rotate --fingerprint <value>
                                        # Re-pin a deployment's rotated key (below)
 ```
@@ -142,6 +145,34 @@ Set `HUITZO_SKIP_UPDATE_CHECK=1` (also `true`, `yes`, `on`) to turn both
 launcher checks off; see the table below for the exact value rule. The Python
 CLI has its own, separate `huitzo pack dev` dependency check (PyPI, cached in
 `~/.config/huitzo/update_check.json`) that honours the same variable.
+
+### Plugin hooks: `--launcher-python`
+
+`huitzo --launcher-python <script.py> [args…]` runs `<script.py>` on the
+managed venv's interpreter (`python -I -X utf8`) and does nothing else:
+no update check, no capability refresh, no `uv` staging, no local-CLI
+detection, no consent prompt, no network, and no file created or
+modified. Stdin/stdout/stderr are inherited and the launcher exits with
+the script's exit code, which makes it usable as a Claude Code exec-form
+hook command on native Windows — no shell required:
+
+```
+huitzo --launcher-version --launcher-python hook.py PreToolUse
+```
+
+- The script's exit codes propagate exactly. Exit `2` stays the script's
+  own — in Claude Code that is BLOCK on PreToolUse and "do not stop" on
+  Stop.
+- Environment failures (no managed venv interpreter, no script or not a
+  file, spawn failure) print **one** line on stderr and exit `3`:
+  deliberately neither `0` (a hook that never ran must not look like a
+  pass) nor `2` (a broken environment must not block every tool call).
+- `--launcher-version` leads the hook argv on purpose: launchers up to
+  0.4.0 do not know `--launcher-python`, they answer the version and
+  exit `0`, so hooks fail open against them. A launcher that knows the
+  flag checks it first, ignores flags that appear before it, and passes
+  everything after the script name to the script verbatim — even if it
+  looks like a launcher flag.
 
 ### Deployment key rotation
 

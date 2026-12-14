@@ -34,6 +34,24 @@ Startup-cost and rate-limit fixes for the per-invocation update check
   launcher (`x`, `off`, `none`, any other junk) no longer do; `on` now skips
   on both sides where it previously only skipped here.
 
+### Added
+
+- **`--launcher-python <script> [args…]`** — run a Python script on the
+  managed venv's interpreter (`python -I -X utf8`) with nothing else on
+  the path: no update check, capability refresh, `uv` staging, local-CLI
+  detection, consent prompt or network, and no file created or modified.
+  Stdio is inherited and the script's exit code propagates exactly,
+  including 2 (Claude Code's BLOCK). Environment failures print one
+  stderr line and exit 3 — never 0, never 2. The flag is checked before
+  every other flag, so the documented hook argv
+  `huitzo --launcher-version --launcher-python hook.py <event>` fails
+  open (version + exit 0) on launchers up to 0.4.0 and runs the hook on
+  this one; everything after the script name reaches the script
+  verbatim. On Windows the interpreter is spawned into a Job Object with
+  `KILL_ON_JOB_CLOSE`, so a hook timeout that kills the launcher also
+  kills the script; on Unix the launcher execs into it
+  (huitzo-launcher#86).
+
 ## 0.4.0 (unreleased)
 
 Security release for the deployment trust-key rotation (Huitzo-Inc/huitzo#2369).

@@ -10,6 +10,7 @@ mod errors;
 mod exec;
 mod install;
 mod keys;
+mod launcher_python;
 mod local_cli;
 mod manifest;
 mod prober;
@@ -27,6 +28,14 @@ use manifest::Manifest;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+
+    // `--launcher-python <script> [args…]` (#86): the Claude Code hook path.
+    // Checked FIRST — before `--use-installed` filtering and every other
+    // `--launcher-*` intercept. The hook argv deliberately leads with
+    // `--launcher-version` so launchers that predate this flag answer the
+    // version and exit 0 (hooks fail open); a launcher that knows the flag
+    // must run the script, not print the version.
+    launcher_python::run_if_requested(&args);
 
     // Opt out of local-CLI detection (#53): delegate to the managed venv
     // unconditionally. Consumed here so it never reaches the Python CLI on
