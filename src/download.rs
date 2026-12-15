@@ -854,12 +854,11 @@ mod tests {
 
     /// `HUITZO_RELEASE_URL` is process-global. CI runs `--test-threads=1`, but
     /// a bare `cargo test` does not, so serialize the tests that set it.
-    static FEED_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// Point `fetch_cli_release` at `url` and return the error it produces.
     /// The guard is held for the whole call so no other test sees the variable.
     fn feed_failure(url: &str) -> Error {
-        let _guard = FEED_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::test_env::lock();
         unsafe { std::env::set_var("HUITZO_RELEASE_URL", url) };
         let result = fetch_cli_release();
         unsafe { std::env::remove_var("HUITZO_RELEASE_URL") };
@@ -1404,7 +1403,7 @@ mod tests {
 
     #[test]
     fn a_github_token_is_never_sent_to_a_non_github_feed() {
-        let _guard = FEED_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::test_env::lock();
         unsafe { std::env::set_var("GITHUB_TOKEN", "ghp_secret") };
         assert_eq!(
             github_token_for("https://api.github.com/repos/x/y/releases").as_deref(),
@@ -1554,7 +1553,7 @@ mod tests {
     /// cleared, so an inherited `HTTPS_PROXY` on a developer machine cannot
     /// change what a test observes.
     fn with_transport_env<T>(vars: &[(&str, &str)], f: impl FnOnce() -> T) -> T {
-        let _guard = FEED_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::test_env::lock();
         let saved: Vec<(&str, Option<String>)> = TRANSPORT_VARS
             .iter()
             .map(|k| (*k, std::env::var(k).ok()))

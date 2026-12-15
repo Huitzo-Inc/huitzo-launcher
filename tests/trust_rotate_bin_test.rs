@@ -99,6 +99,8 @@ impl Blocked {
         let mut cmd = Command::new(bin);
         cmd.args(args)
             .env("HUITZO_HOME", self.home.path())
+            .env("HOME", self.home.path())
+            .env("USERPROFILE", self.home.path())
             .env("HUITZO_SKIP_UPDATE_CHECK", "1")
             .env_remove("VIRTUAL_ENV")
             .env_remove("UV_PROJECT_ENVIRONMENT")

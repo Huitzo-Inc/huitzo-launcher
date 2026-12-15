@@ -23,3 +23,6 @@ pub mod update;
 pub mod uv;
 pub mod uv_manifest;
 pub mod venv;
+
+#[cfg(test)]
+mod test_env;

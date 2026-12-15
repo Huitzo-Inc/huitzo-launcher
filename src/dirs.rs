@@ -1,16 +1,24 @@
 // Copyright (c) 2026 Huitzo Inc. All rights reserved.
 // SPDX-License-Identifier: LicenseRef-Huitzo-Source-Available
 
+#[cfg(test)]
+use std::path::Path;
 use std::path::PathBuf;
 
 /// Returns the Huitzo home directory: `$HUITZO_HOME` or `~/.huitzo/`.
 pub fn huitzo_home() -> PathBuf {
-    if let Ok(val) = std::env::var("HUITZO_HOME") {
-        return PathBuf::from(val);
-    }
-    dirs::home_dir()
-        .expect("Cannot determine home directory")
-        .join(".huitzo")
+    let home = match std::env::var("HUITZO_HOME") {
+        Ok(val) => PathBuf::from(val),
+        #[cfg(test)]
+        Err(_) => crate::test_env::scratch_home(),
+        #[cfg(not(test))]
+        Err(_) => dirs::home_dir()
+            .expect("Cannot determine home directory")
+            .join(".huitzo"),
+    };
+    #[cfg(test)]
+    crate::test_env::assert_scratch(&home);
+    home
 }
 
 /// Returns the managed venv directory: `<huitzo_home>/venv/`.
@@ -69,6 +77,9 @@ pub fn uv_version_stamp() -> PathBuf {
 
 /// Returns the user's home directory, panicking if unavailable.
 pub fn home_dir_or_panic() -> PathBuf {
+    #[cfg(test)]
+    return crate::test_env::scratch_home();
+    #[cfg(not(test))]
     dirs::home_dir().expect("Cannot determine home directory")
 }
 
@@ -128,35 +139,78 @@ pub fn capability_lock_path() -> PathBuf {
 mod tests {
     use super::*;
 
+    /// Run `f` with `HUITZO_HOME` pointing at `<temp>/<name>`, under the shared env lock.
+    fn with_home<T>(name: &str, f: impl FnOnce(&Path) -> T) -> T {
+        let _env = crate::test_env::lock();
+        let root = std::env::temp_dir().join(name);
+        unsafe { std::env::set_var("HUITZO_HOME", &root) };
+        let out = f(&root);
+        unsafe { std::env::remove_var("HUITZO_HOME") };
+        out
+    }
+
     #[test]
     fn huitzo_home_respects_env_override() {
-        // SAFETY: test runs single-threaded via cargo test -- --test-threads=1
-        unsafe { std::env::set_var("HUITZO_HOME", "/tmp/test-huitzo-home") };
-        assert_eq!(huitzo_home(), PathBuf::from("/tmp/test-huitzo-home"));
-        unsafe { std::env::remove_var("HUITZO_HOME") };
+        with_home("test-huitzo-home", |root| assert_eq!(huitzo_home(), root));
     }
 
     #[test]
     fn venv_python_path_is_under_venv() {
-        unsafe { std::env::set_var("HUITZO_HOME", "/tmp/test-huitzo-dirs") };
-        let python = venv_python();
-        assert!(python.starts_with("/tmp/test-huitzo-dirs/venv"));
-        unsafe { std::env::remove_var("HUITZO_HOME") };
+        with_home("test-huitzo-dirs", |root| {
+            assert!(venv_python().starts_with(root.join("venv")));
+        });
     }
 
     #[test]
     fn trust_paths_are_host_scoped() {
-        unsafe { std::env::set_var("HUITZO_HOME", "/tmp/test-huitzo-trust") };
-        assert_eq!(
-            pinned_key_path("huitzo.ai"),
-            PathBuf::from("/tmp/test-huitzo-trust/trust/huitzo.ai.pubkey")
-        );
-        assert_eq!(
-            trust_meta_path("staging.huitzo.ai"),
-            PathBuf::from("/tmp/test-huitzo-trust/trust/staging.huitzo.ai.json")
-        );
-        assert_eq!(sdk_dir(), PathBuf::from("/tmp/test-huitzo-trust/sdk"));
-        assert_eq!(ext_dir(), PathBuf::from("/tmp/test-huitzo-trust/ext"));
+        with_home("test-huitzo-trust", |root| {
+            assert_eq!(
+                pinned_key_path("huitzo.ai"),
+                root.join("trust").join("huitzo.ai.pubkey")
+            );
+            assert_eq!(
+                trust_meta_path("staging.huitzo.ai"),
+                root.join("trust").join("staging.huitzo.ai.json")
+            );
+            assert_eq!(sdk_dir(), root.join("sdk"));
+            assert_eq!(ext_dir(), root.join("ext"));
+        });
+    }
+
+    /// Regression: another test's `remove_var("HUITZO_HOME")` used to leave
+    /// every concurrent resolver pointing at the real `~/.huitzo`, which
+    /// parallel `cargo test` then wrote fixtures into.
+    #[test]
+    fn an_unset_home_never_resolves_to_the_real_home_under_test() {
+        let _env = crate::test_env::lock();
         unsafe { std::env::remove_var("HUITZO_HOME") };
+        let home = huitzo_home();
+        assert!(home.starts_with(std::env::temp_dir()), "{}", home.display());
+        if let Some(real) = dirs::home_dir() {
+            assert!(
+                !home.starts_with(real.join(".huitzo")),
+                "{}",
+                home.display()
+            );
+        }
+        let user_home = home_dir_or_panic();
+        assert!(user_home.starts_with(std::env::temp_dir()));
+    }
+
+    #[test]
+    #[should_panic(expected = "never touch the real home")]
+    fn a_home_outside_the_temp_dir_is_refused_under_test() {
+        let _env = crate::test_env::lock();
+        let outside = std::env::temp_dir()
+            .parent()
+            .unwrap()
+            .join("huitzo-not-scratch");
+        unsafe { std::env::set_var("HUITZO_HOME", &outside) };
+        // The guard panics while the lock is held; poisoning is tolerated by `lock()`.
+        let result = std::panic::catch_unwind(huitzo_home);
+        unsafe { std::env::remove_var("HUITZO_HOME") };
+        if let Err(e) = result {
+            std::panic::resume_unwind(e);
+        }
     }
 }

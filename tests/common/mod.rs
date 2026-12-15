@@ -32,7 +32,13 @@ impl TempHome {
     pub fn new() -> Self {
         let guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
-        unsafe { std::env::set_var("HUITZO_HOME", dir.path()) };
+        // HOME/USERPROFILE too: with HUITZO_HOME removed by a stray test the
+        // library must still not fall back to the real home.
+        unsafe {
+            std::env::set_var("HUITZO_HOME", dir.path());
+            std::env::set_var("HOME", dir.path());
+            std::env::set_var("USERPROFILE", dir.path());
+        }
         Self { dir, _guard: guard }
     }
 
