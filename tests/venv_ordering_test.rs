@@ -208,6 +208,7 @@ impl Host {
             .env_clear()
             .env("PATH", self.path_dir.path())
             .env("HOME", self.home.path())
+            .env("USERPROFILE", self.home.path())
             .env("HUITZO_HOME", self.home.path())
             .env("HUITZO_RELEASE_URL", self.server.url("/releases"))
             // The venv is the subject here, not the wheel. Point the wheel

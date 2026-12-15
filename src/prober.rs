@@ -988,6 +988,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_launcher_is_read_from_the_manifest_and_never_asked_for_a_version() {
+        let _env = crate::test_env::lock();
         let tmp = tempfile::tempdir().unwrap();
         unsafe { std::env::set_var("HUITZO_HOME", tmp.path()) };
         std::fs::create_dir_all(tmp.path().join("bin")).unwrap();
@@ -1040,6 +1041,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_pip_installed_cli_is_asked_directly_and_its_banner_is_cleaned() {
+        let _env = crate::test_env::lock();
         let tmp = tempfile::tempdir().unwrap();
         unsafe { std::env::set_var("HUITZO_HOME", tmp.path()) };
 
@@ -1059,6 +1061,7 @@ mod tests {
 
     #[test]
     fn a_stale_path_falls_back_to_the_managed_launcher() {
+        let _env = crate::test_env::lock();
         // M2: the shell running `install.sh` has the pre-install PATH, so
         // `huitzo` is not on it. The managed binary answers instead, which is
         // what stops the bootstrap ending on "Missing required tools: huitzo".
@@ -1104,6 +1107,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_shadowing_path_install_is_reported_over_the_managed_one() {
+        let _env = crate::test_env::lock();
         // R64: `huitzo` on PATH ahead of $HUITZO_HOME/bin is what the user's
         // shell executes, so it is what the report must name. Reporting the
         // managed launcher here would name a binary that is not the one that
@@ -1158,6 +1162,7 @@ mod tests {
 
     #[test]
     fn installed_cli_version_reads_the_manifest_without_rewriting_it() {
+        let _env = crate::test_env::lock();
         let tmp = tempfile::tempdir().unwrap();
         unsafe { std::env::set_var("HUITZO_HOME", tmp.path()) };
 

@@ -1584,12 +1584,8 @@ mod tests {
 
     // --- #69: one skip rule, and the token on the launcher-version fetch ---
 
-    /// Env vars are process-global; serialize the tests that poke them
-    /// (same pattern as `download.rs`'s feed-env guard).
-    static CHECK_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     fn with_env<T>(vars: &[(&str, Option<&str>)], f: impl FnOnce() -> T) -> T {
-        let _guard = CHECK_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::test_env::lock();
         for (key, value) in vars {
             match value {
                 Some(v) => unsafe { std::env::set_var(key, v) },

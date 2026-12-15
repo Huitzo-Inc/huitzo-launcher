@@ -20,6 +20,9 @@ mod uv;
 mod uv_manifest;
 mod venv;
 
+#[cfg(test)]
+mod test_env;
+
 use std::path::Path;
 
 use errors::Error;
@@ -1264,6 +1267,7 @@ mod tests {
 
     #[test]
     fn a_stale_wheel_in_the_cache_cannot_dictate_provenance() {
+        let _env = crate::test_env::lock();
         // M9 regression. `detect_install_source()` scanned
         // `<huitzo_home>/cache/*.whl` and reported whatever it found, so a
         // wheel left behind by an earlier release — or by an install that

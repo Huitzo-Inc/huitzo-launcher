@@ -355,11 +355,6 @@ mod tests {
         assert!(!needs_update_check(&manifest));
     }
 
-    // HUITZO_HOME is process-global; serialize tests that mutate it so
-    // parallel runners don't stomp on each other's tempdirs (same guard
-    // pattern as the keys/consent test modules).
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     fn test_manifest(seed: u32) -> Manifest {
         Manifest {
             schema_version: 3,
@@ -398,7 +393,7 @@ mod tests {
         // writer's complete manifest.
         const THREADS: usize = 8;
         const ROUNDS: usize = 50;
-        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = crate::test_env::lock();
         let dir = tempfile::tempdir().unwrap();
         unsafe { std::env::set_var("HUITZO_HOME", dir.path()) };
 

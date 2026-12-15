@@ -414,6 +414,7 @@ mod tests {
     #[test]
     #[ignore = "network: downloads the real pinned uv from Astral"]
     fn ensure_uv_stages_a_runnable_real_binary() {
+        let _env = crate::test_env::lock();
         let tmp = tempfile::tempdir().unwrap();
         // SAFETY: an ignored test, run alone; no other thread reads HUITZO_HOME here.
         unsafe { std::env::set_var("HUITZO_HOME", tmp.path()) };

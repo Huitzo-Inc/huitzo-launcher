@@ -746,12 +746,7 @@ mod tests {
     use super::*;
     use ed25519_dalek::SigningKey;
     use rand_core::OsRng;
-    use std::sync::Mutex;
     use tempfile::TempDir;
-
-    // HUITZO_HOME is process-global; serialize tests that mutate it so
-    // parallel runners don't stomp on each other's tempdirs.
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     struct HomeGuard {
         _dir: TempDir,
@@ -765,7 +760,7 @@ mod tests {
     }
 
     fn temp_home() -> HomeGuard {
-        let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let lock = crate::test_env::lock();
         let dir = tempfile::tempdir().unwrap();
         unsafe { std::env::set_var("HUITZO_HOME", dir.path()) };
         HomeGuard {

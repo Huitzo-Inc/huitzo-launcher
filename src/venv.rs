@@ -237,12 +237,8 @@ mod tests {
 
     // --- #69: the cheap launch-path health check ---------------------------
 
-    /// `$HUITZO_HOME` is process-global; serialize the tests that point it at
-    /// a scratch tree (same pattern as the feed-env guard in `download.rs`).
-    static HOME_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     fn with_home<T>(f: impl FnOnce(&Path) -> T) -> T {
-        let _guard = HOME_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::test_env::lock();
         let dir = tempfile::tempdir().unwrap();
         unsafe { std::env::set_var("HUITZO_HOME", dir.path()) };
         let out = f(dir.path());

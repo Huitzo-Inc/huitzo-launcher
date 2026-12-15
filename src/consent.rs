@@ -216,14 +216,10 @@ fn is_stdin_tty() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
-
-    // HUITZO_HOME mutation is process-global; serialize the ledger tests.
-    static LEDGER_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn record_appends_metadata_only_jsonl() {
-        let _g = LEDGER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = crate::test_env::lock();
         let tmp = tempfile::tempdir().unwrap();
         // SAFETY: serialized by LEDGER_LOCK.
         unsafe { std::env::set_var("HUITZO_HOME", tmp.path()) };
@@ -270,7 +266,7 @@ mod tests {
 
     #[test]
     fn ledger_is_append_only_across_calls() {
-        let _g = LEDGER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = crate::test_env::lock();
         let tmp = tempfile::tempdir().unwrap();
         unsafe { std::env::set_var("HUITZO_HOME", tmp.path()) };
 
@@ -299,7 +295,7 @@ mod tests {
     // silently — it must leave a recorded Grant audit trail.
     #[test]
     fn bootstrap_consented_path_records_a_grant() {
-        let _g = LEDGER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = crate::test_env::lock();
         let tmp = tempfile::tempdir().unwrap();
         // SAFETY: serialized by LEDGER_LOCK.
         unsafe {
@@ -330,7 +326,7 @@ mod tests {
     fn ledger_is_owner_only_0600() {
         use std::os::unix::fs::PermissionsExt;
 
-        let _g = LEDGER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = crate::test_env::lock();
         let tmp = tempfile::tempdir().unwrap();
         unsafe { std::env::set_var("HUITZO_HOME", tmp.path()) };
 
