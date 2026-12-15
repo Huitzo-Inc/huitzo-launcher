@@ -852,9 +852,6 @@ mod tests {
 
     use httpmock::prelude::*;
 
-    /// `HUITZO_RELEASE_URL` is process-global. CI runs `--test-threads=1`, but
-    /// a bare `cargo test` does not, so serialize the tests that set it.
-
     /// Point `fetch_cli_release` at `url` and return the error it produces.
     /// The guard is held for the whole call so no other test sees the variable.
     fn feed_failure(url: &str) -> Error {
